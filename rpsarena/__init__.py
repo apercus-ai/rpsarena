@@ -513,15 +513,26 @@ class RPSArena(commands.Cog):
                 "rpsarena: could not edit the match message in guild %s", guild.id
             )
 
-    async def _refund_charged(self, guild: discord.Guild, match: dict) -> bool:
-        """Refund each player still flagged as charged, clearing the flags after the refund.
-        The caller holds the guild lock. Returns False while a refund keeps failing."""
+    async def _refund_charged(
+        self, guild: discord.Guild, match: dict, taken: Optional[List[bool]] = None
+    ) -> bool:
+        """Refund each player whose stake is proven taken, clearing the flags afterwards.
+        A charged flag proves the stake was taken; only a lone taking flag relies on the
+        balance. The caller holds the guild lock. Returns False while a refund fails."""
         cfg = self.config.guild(guild)
         token = match.get("token")
         record = dict(await cfg.matches() or {}).get(token) or match
         stake = int(record.get("stake") or 0)
         charged = [bool(flag) for flag in (record.get("charged") or [])][:2]
         charged += [False] * (2 - len(charged))
+        taking = [bool(flag) for flag in (record.get("taking") or [])][:2]
+        taking += [False] * (2 - len(taking))
+        if taken is not None:
+            # The caller saw these withdrawals return, so their outcome write may be lost.
+            for index in range(2):
+                if bool(taken[index]):
+                    charged[index] = True
+                    taking[index] = False
         refunding = [bool(flag) for flag in (record.get("refunding") or [])][:2]
         refunding += [False] * (2 - len(refunding))
         before = record.get("before") or []
@@ -531,24 +542,30 @@ class RPSArena(commands.Cog):
             matches = dict(await cfg.matches() or {})
             if token not in matches:
                 return
-            matches[token] = {**record, "charged": charged, "refunding": refunding}
+            matches[token] = {
+                **record,
+                "charged": charged,
+                "taking": taking,
+                "refunding": refunding,
+            }
             await cfg.matches.set(matches)
 
         for index, key in enumerate(("p1", "p2")):
             player_id = int(record.get(key) or 0)
-            if not charged[index] or not player_id:
+            if not player_id or not (charged[index] or taking[index]):
                 continue
             member = _bank_member(guild, player_id)
+            start = int(before[index]) if len(before) > index else None
             if refunding[index]:
                 # A refund was started before the crash, so the balance has to say whether
                 # the deposit happened; charging twice or paying twice are both wrong.
-                start = int(before[index]) if len(before) > index else None
                 now = await bank.get_balance(member)
                 if start is not None and now == start - stake:
                     pass  # the stake is still out: finish the refund
                 elif start is not None and now == start:
                     # The refund already happened; only the flags are left.
                     charged[index] = False
+                    taking[index] = False
                     refunding[index] = False
                     await save()
                     continue
@@ -560,10 +577,35 @@ class RPSArena(commands.Cog):
                         guild.id,
                     )
                     charged[index] = False
+                    taking[index] = False
                     refunding[index] = False
                     await save()
                     continue
+            elif not charged[index]:
+                # A lone intent: only the balance can say whether the stake was taken.
+                now = await bank.get_balance(member)
+                if start is not None and now == start - stake:
+                    refunding[index] = True
+                    await save()
+                elif start is not None and now == start:
+                    taking[index] = False
+                    await save()
+                    continue
+                else:
+                    log.error(
+                        "rpsarena: intent of %s in guild %s is unresolved (stake %s, "
+                        "before %s, now %s); not refunding",
+                        player_id,
+                        guild.id,
+                        stake,
+                        start,
+                        now,
+                    )
+                    taking[index] = False
+                    await save()
+                    continue
             else:
+                # A charged outcome proves the stake was taken, whatever the balance says.
                 refunding[index] = True
                 await save()
             try:
@@ -575,14 +617,17 @@ class RPSArena(commands.Cog):
                 settled = False
                 continue
             charged[index] = False
+            taking[index] = False
             refunding[index] = False
             await save()
         return settled
 
-    async def _reconcile(self, guild: discord.Guild, match: dict) -> bool:
+    async def _reconcile(
+        self, guild: discord.Guild, match: dict, taken: Optional[List[bool]] = None
+    ) -> bool:
         """Finish a match left behind by a crash. The caller holds the guild lock.
-        The per-player charged flags are the only proof that a stake was taken.
-        Returns False while a refund or prize keeps failing."""
+        A charged flag proves the stake was taken; only a lone taking flag relies on the
+        balance. Returns False while a refund or prize keeps failing."""
         cfg = self.config.guild(guild)
         token = match.get("token")
         record = dict(await cfg.matches() or {}).get(token)
@@ -592,7 +637,7 @@ class RPSArena(commands.Cog):
         winner = int(record.get("winner") or 0)
         prize = int(record.get("prize") or (2 * stake * 90 // 100))
         if not winner or record.get("cancelled"):
-            return await self._refund_charged(guild, record)
+            return await self._refund_charged(guild, record, taken)
         charged = [bool(flag) for flag in (record.get("charged") or [])][:2]
         charged += [False] * (2 - len(charged))
         winner_index = 0 if int(record.get("p1") or 0) == winner else 1
@@ -962,6 +1007,7 @@ class RPSArena(commands.Cog):
         error = ""
         stored = None
         match = None
+        completed = [False, False]
         async with self._lock(guild):
             if self._unloaded:
                 # A selection may still arrive on a view from before the reload.
@@ -1012,8 +1058,9 @@ class RPSArena(commands.Cog):
             if not await bank.can_spend(interaction.user, stake):
                 await self._reply(interaction, f"你的余额不足，需要 {stake} {currency}。")
                 return
-            # "before" is each player's balance before the stakes were taken; the charged
-            # flags record which stakes were actually taken, and a refund intent uses both.
+            # "before" is each player's balance before the stakes were taken. It is
+            # re-read just before each intent write, so a refund can tell whether the
+            # withdrawal actually moved money.
             before = [
                 await bank.get_balance(challenger),
                 await bank.get_balance(interaction.user),
@@ -1045,6 +1092,7 @@ class RPSArena(commands.Cog):
                 "token": secrets.token_hex(8),
                 "before": before,
                 "charged": [False, False],
+                "taking": [False, False],
             }
             matches[match["token"]] = match
             await cfg.matches.set(matches)
@@ -1055,23 +1103,53 @@ class RPSArena(commands.Cog):
                 await self._reply(interaction, "天梯正在重启，请稍后再试。")
                 return
             try:
-                await bank.withdraw_credits(challenger, stake)
-                # A crash between the withdrawal and this write costs that player the refund.
-                match["charged"][0] = True
+                # The intent is saved before the money moves; the outcome follows the
+                # withdrawal. Only a lone intent needs the balance to decide.
+                match["before"][0] = await bank.get_balance(challenger)
+                match["taking"][0] = True
                 matches[match["token"]] = match
                 await cfg.matches.set(matches)
-                await bank.withdraw_credits(interaction.user, stake)
+                try:
+                    await bank.withdraw_credits(challenger, stake)
+                except Exception:
+                    # Withdrawal failed: take the intent back, best effort.
+                    match["taking"][0] = False
+                    matches[match["token"]] = match
+                    await cfg.matches.set(matches)
+                    raise
+                completed[0] = True
+                match["charged"][0] = True
+                match["taking"][0] = False
+                matches[match["token"]] = match
+                await cfg.matches.set(matches)
+                match["before"][1] = await bank.get_balance(interaction.user)
+                match["taking"][1] = True
+                matches[match["token"]] = match
+                await cfg.matches.set(matches)
+                try:
+                    await bank.withdraw_credits(interaction.user, stake)
+                except Exception:
+                    match["taking"][1] = False
+                    matches[match["token"]] = match
+                    await cfg.matches.set(matches)
+                    raise
+                completed[1] = True
                 match["charged"][1] = True
+                match["taking"][1] = False
                 matches[match["token"]] = match
                 await cfg.matches.set(matches)
             except Exception:
                 log.exception("rpsarena: withdrawal failed")
-                if await self._reconcile(guild, match):
-                    stored_matches = dict(await cfg.matches() or {})
-                    stored_matches.pop(match["token"], None)
-                    await cfg.matches.set(stored_matches)
-                    error = "扣款失败，押注已退还，对局取消。"
-                else:
+                try:
+                    if await self._reconcile(guild, match, taken=completed):
+                        stored_matches = dict(await cfg.matches() or {})
+                        stored_matches.pop(match["token"], None)
+                        await cfg.matches.set(stored_matches)
+                        error = "扣款失败，押注已退还，对局取消。"
+                    else:
+                        error = "扣款失败，押注暂时无法退还，请联系管理员。"
+                except Exception:
+                    log.exception("rpsarena: could not settle the failed accept")
                     error = "扣款失败，押注暂时无法退还，请联系管理员。"
         if error:
             await self._reply(interaction, error)

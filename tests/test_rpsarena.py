@@ -4381,6 +4381,552 @@ async def test_late_post_exit_stops_unsent_views():
     assert cog._round_views == set()
 
 
+class Crash(BaseException):
+    pass
+
+
+async def crash_accept_after(withdrawal, *, close=False):
+    """Start an accept and crash right after the n-th successful withdrawal."""
+    await reset()
+    await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    real_withdraw = bank.withdraw_credits
+    calls = []
+
+    async def withdraw(member, amount):
+        result = await real_withdraw(member, amount)
+        calls.append(member.id)
+        if len(calls) == withdrawal:
+            raise Crash()
+        return result
+
+    bank.withdraw_credits = withdraw
+    try:
+        try:
+            await asyncio.wait_for(task, 5)
+        except Crash:
+            pass
+    finally:
+        bank.withdraw_credits = real_withdraw
+    if close:
+        await cog._close(type("Ctx", (), {"guild": guild})())
+    return accept_inter
+
+
+async def test_crash_after_first_withdrawal_refunds_once():
+    await crash_accept_after(1)
+    data = await state()
+    record = one(data)
+    assert record["taking"] == [True, False]
+    assert record["charged"] == [False, False]
+    assert await balance(ALICE) == 990
+    assert await balance(BOB) == 1000
+    await cog._recover_guild(guild)
+    data = await state()
+    assert data["matches"] == {}
+    assert data["pool"] == 0
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_crash_after_second_withdrawal_refunds_both_once():
+    await crash_accept_after(2)
+    data = await state()
+    record = one(data)
+    assert record["taking"] == [False, True]
+    assert record["charged"] == [True, False]
+    assert await balance(ALICE) == 990
+    assert await balance(BOB) == 990
+    await cog._recover_guild(guild)
+    data = await state()
+    assert data["matches"] == {}
+    assert data["pool"] == 0
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_close_after_first_withdrawal_refunds_once():
+    await crash_accept_after(1, close=True)
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_close_after_second_withdrawal_refunds_both_once():
+    await crash_accept_after(2, close=True)
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_failed_intent_write_after_withdrawal_refunds_and_replies():
+    await reset()
+    await challenge(ALICE)
+    driver = cog.config._driver
+    real_set = driver.set
+    real_withdraw = bank.withdraw_credits
+    gate = {"armed": False}
+
+    async def withdraw(member, amount):
+        result = await real_withdraw(member, amount)
+        gate["armed"] = True
+        return result
+
+    async def failing_set(identifier_data, value=None):
+        if gate["armed"] and "matches" in tuple(identifier_data.identifiers):
+            gate["armed"] = False
+            raise RuntimeError("storage down")
+        return await real_set(identifier_data, value=value)
+
+    driver.set = failing_set
+    bank.withdraw_credits = withdraw
+    try:
+        task, accept_inter = await accept_start(BOB)
+        await asyncio.wait_for(task, 5)
+    finally:
+        driver.set = real_set
+        bank.withdraw_credits = real_withdraw
+    data = await state()
+    assert data["matches"] == {}
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    assert any("押注已退还" in text for text in texts(accept_inter))
+    await cog._recover_guild(guild)
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_intent_without_withdrawal_refunds_nothing():
+    recorded = {
+        "p1": ALICE,
+        "p2": BOB,
+        "stake": 10,
+        "token": "intent",
+        "before": [1000, 1000],
+        "charged": [False, False],
+        "taking": [True, False],
+    }
+    await reset(matches={"intent": recorded}, balances={ALICE: 1000, BOB: 1000})
+    await cog._recover_guild(guild)
+    data = await state()
+    assert data["matches"] == {}
+    assert data["pool"] == 0
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_failed_withdrawal_and_reset_refunds_nothing():
+    await reset()
+    await challenge(ALICE)
+    driver = cog.config._driver
+    real_set = driver.set
+    real_withdraw = bank.withdraw_credits
+    gate = {"armed": False}
+
+    async def withdraw(member, amount):
+        gate["armed"] = True
+        raise ValueError("Insufficient funds")
+
+    async def failing_set(identifier_data, value=None):
+        if gate["armed"] and "matches" in tuple(identifier_data.identifiers):
+            gate["armed"] = False
+            raise RuntimeError("storage down")
+        return await real_set(identifier_data, value=value)
+
+    driver.set = failing_set
+    bank.withdraw_credits = withdraw
+    try:
+        task, accept_inter = await accept_start(BOB)
+        try:
+            await asyncio.wait_for(task, 5)
+        except RuntimeError:
+            pass
+    finally:
+        driver.set = real_set
+        bank.withdraw_credits = real_withdraw
+    data = await state()
+    assert data["matches"] == {}
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    assert any("押注已退还" in text for text in texts(accept_inter))
+    await cog._recover_guild(guild)
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_moved_balance_refund_still_works():
+    recorded = {
+        "p1": ALICE,
+        "p2": BOB,
+        "stake": 10,
+        "token": "moved",
+        "before": [1000, 1000],
+        "charged": [True, False],
+    }
+    await reset(matches={"moved": recorded}, balances={ALICE: 990, BOB: 1000})
+    await claim(ALICE)
+    assert await balance(ALICE) == 1190
+    await cog._recover_guild(guild)
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 1200
+    assert await balance(BOB) == 1000
+
+
+def matches_write_state(value):
+    """(charged, taking, refunding) of a single-record matches write, or None."""
+    if isinstance(value, dict) and len(value) == 1:
+        record = next(iter(value.values()))
+        if isinstance(record, dict) and "charged" in record:
+            return (
+                tuple(bool(flag) for flag in record["charged"]),
+                tuple(bool(flag) for flag in (record.get("taking") or [])),
+                tuple(bool(flag) for flag in (record.get("refunding") or [])),
+            )
+    return None
+
+
+async def test_crash_before_withdrawal_intent_only():
+    # 4: the intent is stored, the withdrawal never ran, so recovery refunds nothing.
+    await reset()
+    await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    real_withdraw = bank.withdraw_credits
+
+    async def withdraw(member, amount):
+        raise Crash()
+
+    bank.withdraw_credits = withdraw
+    try:
+        try:
+            await asyncio.wait_for(task, 5)
+        except Crash:
+            pass
+    finally:
+        bank.withdraw_credits = real_withdraw
+    data = await state()
+    record = one(data)
+    assert record["taking"] == [True, False]
+    assert record["charged"] == [False, False]
+    assert await balance(ALICE) == 1000
+    await cog._recover_guild(guild)
+    data = await state()
+    assert data["matches"] == {}
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_mint_replay_refused():
+    # 6: a lone intent plus any balance that is neither `before` nor `before - stake`
+    # is never refunded; one error names the player and both balances.
+    for stage, credit, expected in (
+        ("before", 1, 1001),
+        ("after", 200, 1190),
+    ):
+        await reset()
+        await challenge(ALICE)
+        task, accept_inter = await accept_start(BOB)
+        real_withdraw = bank.withdraw_credits
+
+        async def withdraw(member, amount, stage=stage):
+            if stage == "before":
+                raise Crash()
+            result = await real_withdraw(member, amount)
+            raise Crash()
+
+        bank.withdraw_credits = withdraw
+        try:
+            try:
+                await asyncio.wait_for(task, 5)
+            except Crash:
+                pass
+        finally:
+            bank.withdraw_credits = real_withdraw
+        await bank.deposit_credits(members[ALICE], credit)
+        handler = capture_logs()
+        try:
+            await cog._recover_guild(guild)
+        finally:
+            release_logs(handler)
+        data = await state()
+        assert data["matches"] == {}
+        assert await balance(ALICE) == expected
+        assert await balance(BOB) == 1000
+        assert sum(1 for r in handler.records if "unresolved" in r.getMessage()) == 1
+
+
+async def test_failed_outcome_write_refunds_and_replies():
+    # 3: the outcome write raises; the local note refunds even though the balance moved.
+    await reset()
+    await challenge(ALICE)
+    driver = cog.config._driver
+    real_set = driver.set
+    real_withdraw = bank.withdraw_credits
+    gate = {"armed": False}
+
+    async def withdraw(member, amount):
+        result = await real_withdraw(member, amount)
+        gate["armed"] = True
+        return result
+
+    async def failing_set(identifier_data, value=None):
+        if gate["armed"] and "matches" in tuple(identifier_data.identifiers):
+            gate["armed"] = False
+            # An unrelated credit lands before the outcome write does.
+            await bank.deposit_credits(members[ALICE], 5)
+            raise RuntimeError("storage down")
+        return await real_set(identifier_data, value=value)
+
+    driver.set = failing_set
+    bank.withdraw_credits = withdraw
+    try:
+        task, accept_inter = await accept_start(BOB)
+        await asyncio.wait_for(task, 5)
+    finally:
+        driver.set = real_set
+        bank.withdraw_credits = real_withdraw
+    data = await state()
+    assert data["matches"] == {}
+    assert await balance(ALICE) == 1005
+    assert await balance(BOB) == 1000
+    assert any("押注已退还" in text for text in texts(accept_inter))
+    await cog._recover_guild(guild)
+    assert await balance(ALICE) == 1005
+    assert await balance(BOB) == 1000
+
+
+async def test_reconcile_save_failure_still_replies_and_refunds_once():
+    # 9: a save inside the reconcile raises; the reply is still sent, recovery refunds once.
+    await reset()
+    await challenge(ALICE)
+    driver = cog.config._driver
+    real_set = driver.set
+    real_withdraw = bank.withdraw_credits
+    real_deposit = bank.deposit_credits
+    gate = {"armed": False, "failed_outcome": False, "failed_refund": False}
+    deposits = []
+
+    async def withdraw(member, amount):
+        result = await real_withdraw(member, amount)
+        gate["armed"] = True
+        return result
+
+    async def deposit(member, amount):
+        deposits.append((member.id, amount))
+        return await real_deposit(member, amount)
+
+    async def failing_set(identifier_data, value=None):
+        if "matches" in tuple(identifier_data.identifiers):
+            state = matches_write_state(value)
+            if gate["armed"] and state == ((True, False), (False, False), ()):
+                gate["armed"] = False
+                gate["failed_outcome"] = True
+                raise RuntimeError("storage down")
+            if (
+                gate["failed_outcome"]
+                and not gate["failed_refund"]
+                and state == ((True, False), (False, False), (True, False))
+            ):
+                gate["failed_refund"] = True
+                raise RuntimeError("storage down")
+        return await real_set(identifier_data, value=value)
+
+    driver.set = failing_set
+    bank.withdraw_credits = withdraw
+    bank.deposit_credits = deposit
+    try:
+        task, accept_inter = await accept_start(BOB)
+        await asyncio.wait_for(task, 5)
+    finally:
+        driver.set = real_set
+        bank.withdraw_credits = real_withdraw
+        bank.deposit_credits = real_deposit
+    assert any("暂时无法退还" in text for text in texts(accept_inter))
+    data = await state()
+    assert len(data["matches"]) == 1
+    assert await balance(ALICE) == 990
+    bank.deposit_credits = deposit
+    try:
+        await cog._recover_guild(guild)
+        assert (await state())["matches"] == {}
+        assert await balance(ALICE) == 1000
+        assert await balance(BOB) == 1000
+        assert deposits == [(ALICE, 10)]
+        await cog._recover_guild(guild)
+        assert deposits == [(ALICE, 10)]
+    finally:
+        bank.deposit_credits = real_deposit
+
+
+async def test_record_removal_failure_still_replies_and_refunds_once():
+    # 9: a failed record removal still replies; the refunded record is later dropped.
+    await reset()
+    await challenge(ALICE)
+    driver = cog.config._driver
+    real_set = driver.set
+    real_withdraw = bank.withdraw_credits
+    real_deposit = bank.deposit_credits
+    gate = {"armed": False, "failed_outcome": False, "failed_pop": False}
+    deposits = []
+
+    async def withdraw(member, amount):
+        result = await real_withdraw(member, amount)
+        gate["armed"] = True
+        return result
+
+    async def deposit(member, amount):
+        deposits.append((member.id, amount))
+        return await real_deposit(member, amount)
+
+    async def failing_set(identifier_data, value=None):
+        if "matches" in tuple(identifier_data.identifiers):
+            state = matches_write_state(value)
+            if gate["armed"] and state == ((True, False), (False, False), ()):
+                gate["armed"] = False
+                gate["failed_outcome"] = True
+                raise RuntimeError("storage down")
+            if gate["failed_outcome"] and not gate["failed_pop"] and value == {}:
+                gate["failed_pop"] = True
+                raise RuntimeError("storage down")
+        return await real_set(identifier_data, value=value)
+
+    driver.set = failing_set
+    bank.withdraw_credits = withdraw
+    bank.deposit_credits = deposit
+    try:
+        task, accept_inter = await accept_start(BOB)
+        await asyncio.wait_for(task, 5)
+    finally:
+        driver.set = real_set
+        bank.withdraw_credits = real_withdraw
+        bank.deposit_credits = real_deposit
+    assert any("暂时无法退还" in text for text in texts(accept_inter))
+    data = await state()
+    assert len(data["matches"]) == 1
+    assert await balance(ALICE) == 1000
+    assert deposits == [(ALICE, 10)]
+    bank.deposit_credits = deposit
+    try:
+        await cog._recover_guild(guild)
+        assert (await state())["matches"] == {}
+        await cog._recover_guild(guild)
+        assert deposits == [(ALICE, 10)]
+    finally:
+        bank.deposit_credits = real_deposit
+
+
+async def reload_in_outcome_window(which):
+    import rpsarena
+
+    await reset()
+    await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    driver = cog.config._driver
+    real_set = driver.set
+    real_withdraw = bank.withdraw_credits
+    gate = asyncio.Event()
+    reached = asyncio.Event()
+    armed = {"on": False, "count": 0}
+
+    async def withdraw(member, amount):
+        result = await real_withdraw(member, amount)
+        armed["count"] += 1
+        if armed["count"] == which:
+            armed["on"] = True
+        return result
+
+    async def gated_set(identifier_data, value=None):
+        if armed["on"] and "matches" in tuple(identifier_data.identifiers):
+            armed["on"] = False
+            reached.set()
+            await gate.wait()
+        return await real_set(identifier_data, value=value)
+
+    driver.set = gated_set
+    bank.withdraw_credits = withdraw
+    fresh = rpsarena.RPSArena(bot)
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        cog.cog_unload()
+        patch_guild_lookup()
+        try:
+            load_task = asyncio.create_task(fresh.cog_load())
+            await asyncio.sleep(0.05)
+            gate.set()
+            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(load_task, 5)
+        finally:
+            unpatch_guild_lookup()
+    finally:
+        gate.set()
+        driver.set = real_set
+        bank.withdraw_credits = real_withdraw
+        fresh.cog_unload()
+    data = await state()
+    assert data["matches"] == {}
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    cog._unloaded = False
+    cog._round_views.clear()
+
+
+async def test_reload_in_first_outcome_window():
+    await reload_in_outcome_window(1)
+
+
+async def test_reload_in_second_outcome_window():
+    await reload_in_outcome_window(2)
+
+
+async def test_confirmed_stakes_refund_whatever_the_balance():
+    # 7: charged stakes are refunded whatever unrelated credits arrived mid-match.
+    import rpsarena
+
+    cases = (
+        ("timeout", "stake", 1010),
+        ("timeout", "daily", 1200),
+        ("timeout", "payday", 1200),
+        ("close", "stake", 1010),
+        ("reload", "stake", 1010),
+    )
+    for mode, credit, expected in cases:
+        await reset()
+        rpsarena.THROW_TIMEOUT = 0.3 if mode == "timeout" else 20.0
+        await challenge(ALICE, 10)
+        token = next(iter((await state())["pending"]))
+        task, accept_inter = await accept_start(BOB, token)
+        await wait_throw_view(accept_inter, BOB)
+        record = await single_match()
+        message = match_message(record)
+        if credit == "stake":
+            await bank.deposit_credits(members[ALICE], 10)
+        elif credit == "daily":
+            await claim(ALICE)
+        else:
+            await bank.deposit_credits(members[ALICE], rpsarena.DAILY_CREDITS)
+        if mode == "timeout":
+            await asyncio.wait_for(task, 5)
+        elif mode == "close":
+            await cog._close(type("Ctx", (), {"guild": guild})())
+            await asyncio.wait_for(task, 5)
+        else:
+            cog.cog_unload()
+            fresh = rpsarena.RPSArena(bot)
+            await fresh._recover_guild(guild)
+            await asyncio.wait_for(task, 5)
+        rpsarena.THROW_TIMEOUT = 20.0
+        assert await balance(ALICE) == expected
+        assert await balance(BOB) == 1000
+        assert (await state())["matches"] == {}
+        expected_text = {
+            "timeout": "双方超时，押注已退还。",
+            "close": "对局因关闭天梯取消，押注已退回。",
+            "reload": "对局因重启取消，押注已退回。",
+        }[mode]
+        assert message.embed.description == expected_text
+        cog._unloaded = False
+        cog._round_views.clear()
+
+
 TESTS = (
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
@@ -4509,6 +5055,22 @@ TESTS = (
     test_recovery_before_timeout_settlement_refunds_and_pays_nothing,
     test_early_deadline_timer_still_pays_timeout_win,
     test_late_post_exit_stops_unsent_views,
+    test_crash_after_first_withdrawal_refunds_once,
+    test_crash_after_second_withdrawal_refunds_both_once,
+    test_close_after_first_withdrawal_refunds_once,
+    test_close_after_second_withdrawal_refunds_both_once,
+    test_failed_intent_write_after_withdrawal_refunds_and_replies,
+    test_intent_without_withdrawal_refunds_nothing,
+    test_failed_withdrawal_and_reset_refunds_nothing,
+    test_moved_balance_refund_still_works,
+    test_crash_before_withdrawal_intent_only,
+    test_mint_replay_refused,
+    test_failed_outcome_write_refunds_and_replies,
+    test_reconcile_save_failure_still_replies_and_refunds_once,
+    test_record_removal_failure_still_replies_and_refunds_once,
+    test_reload_in_first_outcome_window,
+    test_reload_in_second_outcome_window,
+    test_confirmed_stakes_refund_whatever_the_balance,
 )
 
 
