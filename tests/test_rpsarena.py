@@ -265,6 +265,8 @@ class FakeCtx:
         self.channel = fake_channel
         self.author = member
         self.interaction = interaction
+        self.current_parameter = None
+        self.current_argument = None
         self.sent = []
 
     async def send(self, content=None, *, embed=None, view=None, **kw):
@@ -276,6 +278,10 @@ class FakeCtx:
         self.sent.append(message)
         channel.messages[message.id] = message
         return message
+
+    async def defer(self, *, ephemeral=False):
+        if self.interaction is not None:
+            await self.interaction.response.defer(ephemeral=ephemeral)
 
 
 def panel_view():
@@ -2389,7 +2395,9 @@ async def test_daily_claim_stale_panel_and_cap():
     await bank.set_max_balance(default_max_balance, guild)
 
 
-async def test_daily_claim_deposit_failure_rolls_back():
+async def test_daily_claim_deposit_failure_keeps_the_day():
+    import rpsarena
+
     await reset(balances={ALICE: 0})
     real_deposit = bank.deposit_credits
 
@@ -2402,11 +2410,11 @@ async def test_daily_claim_deposit_failure_rolls_back():
     finally:
         bank.deposit_credits = real_deposit
     assert await balance(ALICE) == 0
-    assert await member_conf(ALICE).claim_day() == 0
-    assert any("领取失败" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
+    assert any("领取未成功" in text for text in texts(inter))
     inter = await claim(ALICE)
-    assert await balance(ALICE) == 200
-    assert any("领取成功" in text for text in texts(inter))
+    assert await balance(ALICE) == 0
+    assert any("今天已经领过了" in text for text in texts(inter))
 
 
 async def test_daily_claim_uses_currency_name():
@@ -5174,10 +5182,40 @@ async def test_relief_only_below_minimum_once_per_day():
 
 async def test_relief_two_presses_at_once_pay_once():
     await reset(balances={ALICE: 4})
-    inters = await asyncio.gather(claim(ALICE), claim(ALICE))
+    real_get_balance = bank.get_balance
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    gate = {"first": True}
+
+    async def paused_get_balance(user):
+        if gate["first"]:
+            gate["first"] = False
+            reached.set()
+            await release.wait()
+        return await real_get_balance(user)
+
+    bank.get_balance = paused_get_balance
+    try:
+        first = asyncio.create_task(claim(ALICE))
+        await asyncio.wait_for(reached.wait(), 5)
+        second = asyncio.create_task(claim(ALICE))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while not cog._lock(guild)._waiters:
+            assert loop.time() < deadline, "the second press never reached the lock"
+            await asyncio.sleep(0.001)
+        assert not second.done()
+        release.set()
+        inters = await asyncio.wait_for(asyncio.gather(first, second), 5)
+    finally:
+        bank.get_balance = real_get_balance
     assert await balance(ALICE) == 204
     assert (
         sum(1 for inter in inters if any("领取成功" in text for text in texts(inter)))
+        == 1
+    )
+    assert (
+        sum(1 for inter in inters if any("今天已经领过了" in text for text in texts(inter)))
         == 1
     )
 
@@ -5271,8 +5309,15 @@ async def test_panel_line_carries_the_wait_end_time():
 
 
 async def test_long_wait_can_be_accepted_and_view_timeout_is_unchanged():
+    import rpsarena
+
     await reset()
+    rpsarena.WAIT_UNIT = 0.1
     challenge_inter = await challenge(ALICE, wait=5)
+    token, record = await single_pending()
+    assert record["wait"] == 0.5
+    await asyncio.sleep(0.2)
+    assert token in (await state())["pending"]
     inter = await press_accept(BOB)
     view = accept_view(inter)
     assert view.timeout == 60
@@ -5515,6 +5560,29 @@ def prefix_ctx(member_id):
     return FakeCtx(guild, channel, member=members[member_id])
 
 
+def followup_slash_ctx(member_id):
+    ctx, inter = slash_ctx(member_id)
+
+    async def send(content=None, *, embed=None, view=None, **kwargs):
+        if inter.response.is_done():
+            inter.outbox.append(
+                {
+                    "via": "followup",
+                    "content": content,
+                    "embed": embed,
+                    "view": view,
+                    "ephemeral": kwargs.get("ephemeral", False),
+                }
+            )
+            return FakeMessage(900000 + len(inter.outbox))
+        return await inter.response.send_message(
+            content, embed=embed, view=view, ephemeral=kwargs.get("ephemeral", False)
+        )
+
+    ctx.send = send
+    return ctx, inter
+
+
 def pipeline_ctx(member, command, text):
     from discord.ext.commands.view import StringView
 
@@ -5685,7 +5753,7 @@ async def test_slash_record_command():
     group = bot.get_command("猜拳天梯")
     ctx, inter = slash_ctx(ALICE)
     await group.get_command("我的战绩").callback(cog, ctx)
-    text = next(entry["content"] for entry in inter.outbox if entry["via"] == "response")
+    text = next(entry["content"] for entry in inter.outbox if entry["via"] == "followup")
     assert "本赛季积分 0 分（青铜），0 胜 0 负。" in text
     assert "今日救济金：未领取。" in text
     assert inter.outbox[-1]["ephemeral"] is True
@@ -5697,7 +5765,7 @@ async def test_slash_record_command():
     await member_conf(ALICE).claim_day.set(rpsarena._beijing_day(time.time()))
     ctx, inter = slash_ctx(ALICE)
     await group.get_command("我的战绩").callback(cog, ctx)
-    text = next(entry["content"] for entry in inter.outbox if entry["via"] == "response")
+    text = next(entry["content"] for entry in inter.outbox if entry["via"] == "followup")
     assert "本赛季积分 120 分（黄金），8 胜 3 负。" in text
     assert "今日救济金：已领取。" in text
 
@@ -5854,7 +5922,7 @@ async def test_relief_deposit_after_credit_keeps_the_day():
     assert await balance(ALICE) == 204
 
 
-async def test_relief_deposit_before_credit_frees_the_day():
+async def test_relief_deposit_before_credit_keeps_the_day():
     import rpsarena
 
     await reset(balances={ALICE: 4})
@@ -5869,11 +5937,39 @@ async def test_relief_deposit_before_credit_frees_the_day():
     finally:
         bank.deposit_credits = real_deposit
     assert await balance(ALICE) == 4
-    assert any("领取失败" in text for text in texts(inter))
-    assert await member_conf(ALICE).claim_day() == 0
+    assert any("领取未成功" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
     inter = await claim(ALICE)
-    assert any("领取成功" in text for text in texts(inter))
-    assert await balance(ALICE) == 204
+    assert any("今天已经领过了" in text for text in texts(inter))
+    assert await balance(ALICE) == 4
+
+
+async def test_relief_transfer_after_failed_save_keeps_the_day():
+    import rpsarena
+
+    await reset(balances={ALICE: 4})
+    real_deposit = bank.deposit_credits
+    deposits = []
+
+    async def deposit(member, amount):
+        deposits.append((member.id, amount))
+        await real_deposit(member, amount)
+        # The member moves the allowance away before the handler reads the balance.
+        await bank.set_balance(member, 4)
+        raise RuntimeError("save failed")
+
+    bank.deposit_credits = deposit
+    try:
+        inter = await claim(ALICE)
+    finally:
+        bank.deposit_credits = real_deposit
+    assert deposits == [(ALICE, rpsarena.DAILY_CREDITS)]
+    assert await balance(ALICE) == 4
+    assert any("领取未成功" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
+    inter = await claim(ALICE)
+    assert any("今天已经领过了" in text for text in texts(inter))
+    assert await balance(ALICE) == 4
 
 
 async def test_relief_unconfirmed_result_keeps_the_day():
@@ -5894,9 +5990,11 @@ async def test_relief_unconfirmed_result_keeps_the_day():
     finally:
         bank.deposit_credits = real_deposit
         release_logs(handler)
-    assert any("无法确认" in text for text in texts(inter))
+    assert any("领取未成功" in text for text in texts(inter))
     assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
-    assert sum(1 for record in handler.records if "unconfirmed" in record.getMessage()) == 1
+    assert sum(
+        1 for record in handler.records if "keeping the day marked" in record.getMessage()
+    ) == 1
     inter = await claim(ALICE)
     assert any("今天已经领过了" in text for text in texts(inter))
 
@@ -5921,9 +6019,11 @@ async def test_relief_unconfirmed_result_keeps_the_day():
         bank.deposit_credits = real_deposit
         bank.get_balance = real_balance
         release_logs(handler)
-    assert any("无法确认" in text for text in texts(inter))
+    assert any("领取未成功" in text for text in texts(inter))
     assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
-    assert sum(1 for record in handler.records if "unconfirmed" in record.getMessage()) == 1
+    assert sum(
+        1 for record in handler.records if "keeping the day marked" in record.getMessage()
+    ) == 1
 
 
 
@@ -6035,7 +6135,7 @@ async def test_code_crash_after_dm_before_bookkeeping():
     assert len(members[ALICE].dms) == 2
 
 
-async def test_admin_settlement_during_dm_loop_promises_nothing_twice():
+async def test_settlement_while_delivering_is_refused():
     await reset(balances={ALICE: 1000, BOB: 1000})
     await set_ranking(200, 1)(ALICE)
     await set_ranking(180, 1)(BOB)
@@ -6061,7 +6161,16 @@ async def test_admin_settlement_during_dm_loop_promises_nothing_twice():
     first = asyncio.create_task(cog._settle_season(guild))
     try:
         await asyncio.wait_for(reached.wait(), 5)
-        await cog._settle_season(guild)
+        cmd = bot.get_command("rpsarena").get_command("结算赛季")
+        ctx = prefix_ctx(ALICE)
+        try:
+            await cmd.callback(cog, ctx)
+        except commands.UserFeedbackCheckFailure as exc:
+            refusal = str(exc)
+        else:
+            raise AssertionError("a settlement while delivering must be refused")
+        assert "上赛季奖励还在发放" in refusal
+        assert await cog._settle_season(guild) is False
         release.set()
         await asyncio.wait_for(first, 5)
     finally:
@@ -6071,8 +6180,71 @@ async def test_admin_settlement_during_dm_loop_promises_nothing_twice():
     assert data["season"] == 1
     assert data["payouts"] == []
     assert data["codes"] == {}
-    assert members[ALICE].dms == [code_dm("CODE-A")] * 2
-    assert members[BOB].dms == [code_dm("CODE-B")] * 2
+    assert members[ALICE].dms == [code_dm("CODE-A")]
+    assert members[BOB].dms == [code_dm("CODE-B")]
+    assert len(channel.sent) == 1
+    assert "CODE-A" not in channel.sent[0]["content"]
+
+
+async def test_settlement_started_while_locked_sends_no_second_dm():
+    # A settlement that passes the delivering check before the first one sets the flag
+    # must still be refused once it gets the lock: the paid entries are kept for their
+    # DMs, so a second delivery would message every winner twice.
+    await reset(balances={ALICE: 100, BOB: 100})
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(180, 1)(BOB)
+    cfg = cog.config.guild(guild)
+    await cfg.pool.set(100)
+    await cfg.codes.set({"1": ["CODE-A"], "2": ["CODE-B"]})
+    await cfg.season_end.set(int(time.time()) - 1)
+    real_dm = cog._dm_code
+    real_deposit = bank.deposit_credits
+    holding_lock = asyncio.Event()
+    release_lock = asyncio.Event()
+    dm_reached = asyncio.Event()
+    release_dm = asyncio.Event()
+    deposit_gate = {"first": True}
+    dm_gate = {"first": True}
+
+    async def paused_deposit(member, amount):
+        if deposit_gate["first"]:
+            deposit_gate["first"] = False
+            holding_lock.set()
+            await release_lock.wait()
+        return await real_deposit(member, amount)
+
+    async def paused_dm(user_id, code):
+        if dm_gate["first"]:
+            dm_gate["first"] = False
+            dm_reached.set()
+            await release_dm.wait()
+        return await real_dm(user_id, code)
+
+    bank.deposit_credits = paused_deposit
+    cog._dm_code = paused_dm
+    bot.get_user = lambda user_id: members.get(user_id)
+    try:
+        first = asyncio.create_task(cog._settle_season(guild))
+        await asyncio.wait_for(holding_lock.wait(), 5)
+        forced = asyncio.create_task(cog._settle_season(guild, force=True))
+        await asyncio.sleep(0)  # passes the delivering check, then waits for the lock
+        assert not forced.done()
+        release_lock.set()
+        await asyncio.wait_for(dm_reached.wait(), 5)
+        assert await asyncio.wait_for(forced, 5) is False
+        assert not first.done()
+        release_dm.set()
+        assert await asyncio.wait_for(first, 5) is True
+    finally:
+        bank.deposit_credits = real_deposit
+        cog._dm_code = real_dm
+        del bot.get_user
+    data = await state()
+    assert data["season"] == 1
+    assert data["payouts"] == []
+    assert data["codes"] == {}
+    assert members[ALICE].dms == [code_dm("CODE-A")]
+    assert members[BOB].dms == [code_dm("CODE-B")]
 
 
 async def test_code_failed_bookkeeping_write_continues():
@@ -6151,6 +6323,326 @@ async def test_paid_entry_is_not_deposited_again():
 
 
 
+async def test_slash_close_answers_and_refunds():
+    await reset()
+    challenge_a, accept_a, task_a, record_a = await start_match(ALICE, BOB)
+    challenge_b, accept_b, task_b, record_b = await start_match(CAROL, DAVE)
+    assert len(await match_records()) == 2
+    ctx, inter = followup_slash_ctx(ALICE)
+    await bot.get_command("rpsarena").get_command("关闭").callback(cog, ctx)
+    data = await state()
+    assert data["matches"] == {}
+    for member_id in (ALICE, BOB, CAROL, DAVE):
+        assert await balance(member_id) == 1000
+    defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+    assert len(defers) == 1 and defers[0]["ephemeral"] is True
+    answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+    assert [entry["content"] for entry in answers] == ["天梯已关闭，未结算的押注已退回。"]
+    await asyncio.wait_for(task_a, 5)
+    await asyncio.wait_for(task_b, 5)
+
+
+async def test_slash_close_refusal_answers_once():
+    await reset()
+    challenge_inter, accept_inter, task, record = await start_match(ALICE, BOB)
+    real_deposit = bank.deposit_credits
+
+    async def deposit(member, amount):
+        if member.id == BOB:
+            raise RuntimeError("storage down")
+        return await real_deposit(member, amount)
+
+    bank.deposit_credits = deposit
+    ctx, inter = followup_slash_ctx(ALICE)
+    cmd = bot.get_command("rpsarena").get_command("关闭")
+    ctx.command = cmd
+    ctx.bot = bot
+    ctx.message = FakeMessage(MESSAGE_ID + 1000)
+    exc = None
+    try:
+        try:
+            await cmd.callback(cog, ctx)
+        except commands.UserFeedbackCheckFailure as error:
+            exc = error
+    finally:
+        bank.deposit_credits = real_deposit
+    assert exc is not None
+    defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+    assert len(defers) == 1 and defers[0]["ephemeral"] is True
+    from redbot.core._events import init_events
+
+    init_events(bot, bot._cli_flags)
+    ctx.cog = cog
+    await bot.on_command_error(ctx, exc)
+    answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+    assert [entry["content"] for entry in answers] == [str(exc)]
+    for view in list(cog._round_views):
+        view.stop()
+        for event in view.round.events.values():
+            event.set()
+    await asyncio.wait_for(task, 5)
+
+
+async def test_slash_commands_defer_once():
+    group = bot.get_command("猜拳天梯")
+    admin = bot.get_command("rpsarena")
+    cases = (
+        ("关闭", admin, {}, "天梯已关闭"),
+        ("结算赛季", admin, {"season_end": int(time.time()) - 1}, "本赛季已结算"),
+        ("兑换码", admin, {}, "已加入第 1 名"),
+        ("每日领取", group, {"balances": {ALICE: 4}}, "领取成功"),
+        ("排行榜", group, {}, "你还没有战绩"),
+        ("我的战绩", group, {}, "本赛季积分"),
+        ("取消挑战", group, {}, "你没有等待应战的挑战"),
+    )
+    for name, owner, overrides, expected in cases:
+        await reset(**overrides)
+        ctx, inter = followup_slash_ctx(ALICE)
+        cmd = owner.get_command(name)
+        if name == "兑换码":
+            await cmd.callback(cog, ctx, 1, "CODE-X")
+        else:
+            await cmd.callback(cog, ctx)
+        defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+        assert len(defers) == 1, name
+        assert defers[0]["ephemeral"] is True, name
+        answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+        assert len(answers) == 1, (name, answers)
+        assert expected in (answers[0]["content"] or ""), (name, answers)
+
+
+async def test_slash_open_defers_public_and_posts_panel():
+    await reset()
+    ctx, inter = followup_slash_ctx(ALICE)
+    await bot.get_command("rpsarena").get_command("开启").callback(cog, ctx)
+    defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+    assert len(defers) == 1
+    assert defers[0]["ephemeral"] is False
+    answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+    assert len(answers) == 1
+    entry = answers[0]
+    assert entry["embed"] is not None
+    assert entry["view"] is not None
+    labels = [getattr(button, "label", None) for button in entry["view"].children]
+    assert labels == ["挑战", "应战", "领取", "排行榜"]
+    assert entry["ephemeral"] is False
+
+
+async def test_slash_challenge_and_accept_never_defer():
+    import rpsarena
+
+    await reset()
+    group = bot.get_command("猜拳天梯")
+    ctx, inter = slash_ctx(ALICE)
+    await group.get_command("挑战").callback(cog, ctx)
+    assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
+    assert any(entry["via"] == "response_modal" for entry in inter.outbox)
+
+    await challenge(ALICE)
+    ctx, inter = slash_ctx(BOB)
+    await group.get_command("应战").callback(cog, ctx)
+    assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
+    views = [
+        entry["view"]
+        for entry in inter.outbox
+        if entry["via"] == "response" and isinstance(entry.get("view"), rpsarena.AcceptView)
+    ]
+    assert len(views) == 1
+    assert views[0].presser_id == BOB
+
+
+
+async def test_prefix_commands_never_defer():
+    group = bot.get_command("猜拳天梯")
+    admin = bot.get_command("rpsarena")
+    cases = (
+        ("开启", admin, "panel"),
+        ("关闭", admin, "天梯已关闭"),
+        ("结算赛季", admin, "本赛季已结算"),
+        ("兑换码", admin, "已加入第 1 名"),
+        ("排行榜", group, "请使用斜杠命令"),
+        ("我的战绩", group, "本赛季积分"),
+        ("每日领取", group, "请使用斜杠命令"),
+        ("挑战", group, "请使用斜杠命令"),
+        ("应战", group, "请使用斜杠命令"),
+        ("取消挑战", group, "你没有等待应战的挑战"),
+    )
+    for name, owner, expected in cases:
+        await reset()
+        ctx = prefix_ctx(ALICE)
+        cmd = owner.get_command(name)
+        if name == "兑换码":
+            await cmd.callback(cog, ctx, 1, "CODE-P")
+        elif name == "结算赛季":
+            await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+            await cmd.callback(cog, ctx)
+        else:
+            await cmd.callback(cog, ctx)
+        assert ctx.interaction is None
+        assert len(ctx.sent) == 1, (name, [message.content for message in ctx.sent])
+        if expected == "panel":
+            assert ctx.sent[0].embed is not None
+        else:
+            assert expected in (ctx.sent[0].content or ""), (name, ctx.sent[0].content)
+
+
+async def test_command_pipeline():
+    await reset()
+    admin = bot.get_command("rpsarena")
+    member_group = bot.get_command("猜拳天梯")
+    admin_member = members[ALICE]
+    admin_member.guild_permissions = discord.Permissions(manage_guild=True)
+    normal_member = members[CAROL]
+    normal_member.guild_permissions = discord.Permissions.none()
+
+    # Command.invoke runs the before-invoke hooks, which wait for Red to be ready.
+    bot._red_ready.set()
+    try:
+        ctx = pipeline_ctx(admin_member, admin.get_command("兑换码"), "1 CODE-PIPE")
+        ctx.permissions = admin_member.guild_permissions
+        await admin.get_command("兑换码").invoke(ctx)
+        assert await cog.config.guild(guild).codes() == {"1": ["CODE-PIPE"]}
+        assert any("已加入第 1 名" in (message.content or "") for message in ctx.sent)
+
+        ctx = pipeline_ctx(normal_member, member_group.get_command("我的战绩"), "")
+        ctx.permissions = discord.Permissions.none()
+        await member_group.get_command("我的战绩").invoke(ctx)
+        assert any("本赛季积分" in (message.content or "") for message in ctx.sent)
+
+        await cog.config.guild(guild).codes.set({})
+        ctx = pipeline_ctx(normal_member, admin.get_command("兑换码"), "1 CODE-NO")
+        ctx.permissions = discord.Permissions.none()
+        try:
+            await admin.get_command("兑换码").invoke(ctx)
+        except commands.CheckFailure:
+            pass
+        else:
+            raise AssertionError("a member without manage_guild must be refused")
+        assert await cog.config.guild(guild).codes() == {}
+        assert ctx.sent == []
+
+        for group in (member_group, admin):
+            dm_ctx = pipeline_ctx(normal_member, group, "")
+            dm_ctx.guild = None
+            try:
+                await group.invoke(dm_ctx)
+            except commands.NoPrivateMessage:
+                pass
+            else:
+                raise AssertionError("a DM context must be refused")
+    finally:
+        bot._red_ready.clear()
+
+
+async def test_accept_command_view_store_start():
+    import rpsarena
+    from discord.ui.view import ViewStore
+
+    await reset()
+    challenge_inter = await challenge(ALICE)
+    token = next(iter((await state())["pending"]))
+    ctx, inter = slash_ctx(BOB)
+    await bot.get_command("猜拳天梯").get_command("应战").callback(cog, ctx)
+    view = next(entry["view"] for entry in inter.outbox if entry["via"] == "response")
+    assert isinstance(view, rpsarena.AcceptView)
+    select = view.children[0]
+    store = ViewStore(state=None)
+    store.add_view(view, message_id=777777)
+    accept_inter = FakeInteraction(members[BOB])
+    accept_inter.message = FakeMessage(777777)
+    accept_inter.data = {
+        "component_type": 3,
+        "custom_id": select.custom_id,
+        "values": [token],
+    }
+    store.dispatch_view(3, select.custom_id, accept_inter)
+    await wait_throw_view(accept_inter, BOB)
+    assert len(await match_records()) == 1
+    assert (await state())["pending"] == {}
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await wait_matches_empty()
+    assert await balance(ALICE) == 1008
+    view.stop()
+
+
+async def test_coded_entry_moved_balance_returns_to_pool():
+    await reset(
+        balances={ALICE: 1100},
+        season=1,
+        season_end=int(time.time()) + 3600,
+        pool=100,
+        payouts=[
+            {
+                "id": ALICE,
+                "rank": 1,
+                "amount": 250,
+                "code": "CODE-ONE",
+                "before": 1000,
+                "paying": True,
+            }
+        ],
+        codes={"1": ["CODE-ONE"]},
+    )
+    await cog._settle_season(guild)
+    data = await state()
+    assert data["payouts"] == []
+    assert data["codes"] == {"1": ["CODE-ONE"]}
+    assert data["pool"] == 350
+    assert await balance(ALICE) == 1100
+
+    await set_ranking(200, 1)(BOB)
+    await member_conf(BOB).season.set(1)
+    await cog.config.guild(guild).pool.set(100)
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+        del bot.get_user
+    assert members[BOB].dms == [code_dm("CODE-ONE")]
+    assert (await state())["codes"] == {}
+
+
+async def test_coded_entry_cap_returns_to_pool():
+    await reset(
+        balances={ALICE: 1000},
+        season=1,
+        season_end=int(time.time()) + 3600,
+        pool=100,
+        payouts=[
+            {"id": ALICE, "rank": 1, "amount": 250, "code": "CODE-ONE", "before": 1000}
+        ],
+        codes={"1": ["CODE-ONE"]},
+    )
+    await bank.set_max_balance(1100, guild)
+    await cog._settle_season(guild)
+    data = await state()
+    assert data["payouts"] == []
+    assert data["codes"] == {"1": ["CODE-ONE"]}
+    assert data["pool"] == 350
+    assert await balance(ALICE) == 1000
+    await bank.set_max_balance(default_max_balance, guild)
+
+    await set_ranking(200, 1)(BOB)
+    await member_conf(BOB).season.set(1)
+    await cog.config.guild(guild).pool.set(100)
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+        del bot.get_user
+    assert members[BOB].dms == [code_dm("CODE-ONE")]
+    assert (await state())["codes"] == {}
+
+
+
 TESTS = (
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
@@ -6219,7 +6711,7 @@ TESTS = (
     test_modal_submit_without_message_uses_captured_panel,
     test_daily_claim_once_per_beijing_day,
     test_daily_claim_stale_panel_and_cap,
-    test_daily_claim_deposit_failure_rolls_back,
+    test_daily_claim_deposit_failure_keeps_the_day,
     test_daily_claim_uses_currency_name,
     test_daily_claim_takes_one_allowance_under_contention,
     test_daily_claim_survives_match_settlement,
@@ -6326,13 +6818,25 @@ TESTS = (
     test_stale_stake_modal_after_reopen,
     test_closed_ladder_refuses_member_commands,
     test_relief_deposit_after_credit_keeps_the_day,
-    test_relief_deposit_before_credit_frees_the_day,
+    test_relief_deposit_before_credit_keeps_the_day,
+    test_relief_transfer_after_failed_save_keeps_the_day,
     test_relief_unconfirmed_result_keeps_the_day,
     test_code_crash_after_deposit_before_dm,
     test_code_crash_after_dm_before_bookkeeping,
-    test_admin_settlement_during_dm_loop_promises_nothing_twice,
+    test_settlement_while_delivering_is_refused,
+    test_settlement_started_while_locked_sends_no_second_dm,
     test_code_failed_bookkeeping_write_continues,
     test_paid_entry_is_not_deposited_again,
+    test_slash_close_answers_and_refunds,
+    test_slash_close_refusal_answers_once,
+    test_slash_commands_defer_once,
+    test_slash_open_defers_public_and_posts_panel,
+    test_slash_challenge_and_accept_never_defer,
+    test_prefix_commands_never_defer,
+    test_command_pipeline,
+    test_accept_command_view_store_start,
+    test_coded_entry_moved_balance_returns_to_pool,
+    test_coded_entry_cap_returns_to_pool,
 )
 
 

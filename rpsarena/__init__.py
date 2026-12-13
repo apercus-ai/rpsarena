@@ -255,6 +255,7 @@ class RPSArena(commands.Cog):
         self._accept_views = set()
         # The live message of each match, so an edit never depends on the stored id.
         self._match_messages: Dict[str, discord.Message] = {}
+        self._delivering = False
         self._unloaded = False
 
     async def cog_load(self) -> None:
@@ -1270,7 +1271,7 @@ class RPSArena(commands.Cog):
                 elif max_balance and balance + DAILY_CREDITS > max_balance:
                     reply = "余额将超过上限，无法领取。"
                 else:
-                    # Mark first, so a crash can never pay this day twice.
+                    # Mark first, so a crash or a failed save can never pay this day twice.
                     await claim_cfg.claim_day.set(today)
                     try:
                         await bank.deposit_credits(interaction.user, DAILY_CREDITS)
@@ -1289,20 +1290,17 @@ class RPSArena(commands.Cog):
                             reply = (
                                 f"领取成功：+{DAILY_CREDITS} {currency}，当前余额 {now}。"
                             )
-                        elif now == balance:
-                            await claim_cfg.claim_day.set(last)
-                            reply = "领取失败，请稍后再试。"
                         else:
                             log.error(
-                                "rpsarena: daily claim of %s in guild %s is unconfirmed "
-                                "(before %s, now %s); keeping the day marked",
+                                "rpsarena: daily claim of %s in guild %s failed; "
+                                "keeping the day marked (before %s, now %s)",
                                 interaction.user.id,
                                 guild.id,
                                 balance,
                                 now,
                             )
                             reply = (
-                                "领取结果暂时无法确认，请稍后查看余额；若未到账，请联系管理员。"
+                                "领取未成功，今天的领取机会已经用掉；如需补发请联系管理员。"
                             )
                     else:
                         new_balance = await bank.get_balance(interaction.user)
@@ -1337,6 +1335,8 @@ class RPSArena(commands.Cog):
     async def _answer(self, ctx: commands.Context, text: str) -> None:
         if ctx.interaction is None:
             await ctx.send(text)
+        elif ctx.interaction.response.is_done():
+            await ctx.interaction.followup.send(text, ephemeral=True)
         else:
             await ctx.interaction.response.send_message(text, ephemeral=True)
 
@@ -1760,8 +1760,11 @@ class RPSArena(commands.Cog):
     async def _settle_season(
         self, guild: discord.Guild, *, force: bool = False, now: Optional[float] = None
     ) -> bool:
-        """End the current season and pay the promised prizes. Returns False during a live match.
-        Shares nobody claimed, and rounding leftovers, stay in the pool."""
+        """End the current season and pay the promised prizes. Returns False during a live match
+        or while another settlement is delivering. Shares nobody claimed, and rounding
+        leftovers, stay in the pool."""
+        if self._delivering:
+            return False
         cfg = self.config.guild(guild)
         current = time.time() if now is None else now
         rows = []
@@ -1769,6 +1772,10 @@ class RPSArena(commands.Cog):
         notes = []
         started = False
         async with self._lock(guild):
+            # Re-check under the lock: a settlement that passed the check above may have
+            # set the flag while this one was waiting, and its paid entries still owe DMs.
+            if self._delivering:
+                return False
             data = await cfg.all()
             if data.get("matches"):
                 return False
@@ -1842,32 +1849,36 @@ class RPSArena(commands.Cog):
                 rows.extend(paid)
                 deliveries.extend(delivered_codes)
                 notes.extend(failed_notes)
-        for player_id, rank, code, entry in deliveries:
-            try:
-                await self._dm_code(player_id, code)
-            except Exception as exc:
-                log.warning(
-                    "rpsarena: reward code %s for rank %s could not be DM'd to %s "
-                    "in guild %s: %s",
-                    code,
-                    rank,
-                    player_id,
-                    guild.id,
-                    exc,
-                )
-                notes.append(
-                    f"<@{player_id}> 的兑换码因无法私信而未送达，请管理员对照日志手动补发"
-                )
-            # Single-use either way: a failed one must not go to the next winner.
-            # A failed write leaves the entry for the next tick; the loop goes on.
-            try:
-                await self._drop_delivery(guild, entry, code)
-            except Exception:
-                log.exception(
-                    "rpsarena: could not clear the delivered reward code %s in guild %s",
-                    code,
-                    guild.id,
-                )
+        self._delivering = True
+        try:
+            for player_id, rank, code, entry in deliveries:
+                try:
+                    await self._dm_code(player_id, code)
+                except Exception as exc:
+                    log.warning(
+                        "rpsarena: reward code %s for rank %s could not be DM'd to %s "
+                        "in guild %s: %s",
+                        code,
+                        rank,
+                        player_id,
+                        guild.id,
+                        exc,
+                    )
+                    notes.append(
+                        f"<@{player_id}> 的兑换码因无法私信而未送达，请管理员对照日志手动补发"
+                    )
+                # Single-use either way: a failed one must not go to the next winner.
+                # A failed write leaves the entry for the next tick; the loop goes on.
+                try:
+                    await self._drop_delivery(guild, entry, code)
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not clear the delivered reward code %s in guild %s",
+                        code,
+                        guild.id,
+                    )
+        finally:
+            self._delivering = False
         currency = await bank.get_currency_name(guild)
         lines = [
             f"{rank}. <@{player_id}> — {amount} {currency}"
@@ -2001,6 +2012,7 @@ class RPSArena(commands.Cog):
     @猜拳天梯.command(name="我的战绩")
     async def 我的战绩(self, ctx: commands.Context) -> None:
         """查看本赛季战绩与今日救济金状态。"""
+        await ctx.defer(ephemeral=True)
         await self._on_record(ctx)
 
     @猜拳天梯.command(name="每日领取")
@@ -2030,6 +2042,7 @@ class RPSArena(commands.Cog):
     @猜拳天梯.command(name="取消挑战")
     async def 取消挑战(self, ctx: commands.Context) -> None:
         """取消自己等待应战的挑战。"""
+        await ctx.defer(ephemeral=True)
         await self._cancel_challenge(ctx)
 
     @commands.hybrid_group(
@@ -2045,23 +2058,33 @@ class RPSArena(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def 开启(self, ctx: commands.Context) -> None:
         """开启猜拳天梯并发布面板（管理员）。"""
+        await ctx.defer()
         await self._open(ctx)
 
     @猜拳天梯管理.command(name="关闭")
     @checks.admin_or_permissions(manage_guild=True)
     async def 关闭(self, ctx: commands.Context) -> None:
         """关闭猜拳天梯，退还未结算的押注（管理员）。"""
+        await ctx.defer(ephemeral=True)
         await self._close(ctx)
+        await ctx.send("天梯已关闭，未结算的押注已退回。")
 
     @猜拳天梯管理.command(name="结算赛季")
     @checks.admin_or_permissions(manage_guild=True)
     async def 结算赛季(self, ctx: commands.Context) -> None:
         """立即结算本赛季（管理员）。"""
+        await ctx.defer(ephemeral=True)
         guild = ctx.guild
         if guild is None:
             raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
+        if self._delivering:
+            raise commands.UserFeedbackCheckFailure("上赛季奖励还在发放，请稍后再试。")
         if not await self._settle_season(guild, force=True):
-            raise commands.UserFeedbackCheckFailure("对局进行中，无法结算。")
+            raise commands.UserFeedbackCheckFailure(
+                "上赛季奖励还在发放，请稍后再试。"
+                if self._delivering
+                else "对局进行中，无法结算。"
+            )
         await ctx.send("本赛季已结算。")
 
     @猜拳天梯管理.command(name="兑换码")
@@ -2072,6 +2095,7 @@ class RPSArena(commands.Cog):
         self, ctx: commands.Context, rank: int, code: Optional[str] = None
     ) -> None:
         """追加或清空某名次的兑换码（管理员）。"""
+        await ctx.defer(ephemeral=True)
         guild = ctx.guild
         if guild is None:
             raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
