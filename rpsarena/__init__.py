@@ -10,6 +10,7 @@ import types
 from typing import Dict, List, Optional, Tuple
 
 import discord
+from discord import app_commands
 from redbot.core import Config, bank, checks, commands
 from redbot.core.bot import Red
 
@@ -455,14 +456,19 @@ class RPSArena(commands.Cog):
         interaction: discord.Interaction,
         data: dict,
         message_id: Optional[int] = None,
+        command: bool = False,
     ) -> bool:
         """Refuse presses on a panel that was moved or closed but could not be deleted."""
         current = int(data["message_id"] or 0)
-        actual = (
-            getattr(interaction.message, "id", 0) if message_id is None else message_id
-        )
-        if current and current == actual:
-            return True
+        if command:
+            if current:
+                return True
+        else:
+            actual = (
+                getattr(interaction.message, "id", 0) if message_id is None else message_id
+            )
+            if current and current == actual:
+                return True
         await self._reply(
             interaction,
             "天梯尚未开启。"
@@ -898,15 +904,18 @@ class RPSArena(commands.Cog):
             self._expiry.pop((guild_id, token), None)
             self._challenges.pop((guild_id, token), None)
 
-    async def _on_challenge(self, interaction: discord.Interaction) -> None:
+    async def _on_challenge(
+        self, interaction: discord.Interaction, command: bool = False
+    ) -> None:
         guild = interaction.guild
         if guild is None:
             await self._reply(interaction, "只能在服务器中使用。")
             return
         cfg = self.config.guild(guild)
+        panel_id = 0
         async with self._lock(guild):
             data = await cfg.all()
-            if not await self._on_current_panel(interaction, data):
+            if not await self._on_current_panel(interaction, data, command=command):
                 return
             if _player_busy(data.get("matches") or {}, interaction.user.id):
                 await self._reply(interaction, "你已有对局正在进行，无法发起挑战。")
@@ -917,7 +926,11 @@ class RPSArena(commands.Cog):
             ):
                 await self._reply(interaction, "你已有挑战正在等待应战。")
                 return
-        panel_id = getattr(interaction.message, "id", 0)
+            panel_id = (
+                int(data["message_id"] or 0)
+                if command
+                else getattr(interaction.message, "id", 0)
+            )
         try:
             await interaction.response.send_modal(StakeModal(self, guild, panel_id))
         except (discord.HTTPException, discord.InteractionResponded):
@@ -985,7 +998,9 @@ class RPSArena(commands.Cog):
         await self._reply(interaction, "挑战已发起，等待对方应战。")
         await self._refresh(guild)
 
-    async def _on_accept(self, interaction: discord.Interaction) -> None:
+    async def _on_accept(
+        self, interaction: discord.Interaction, command: bool = False
+    ) -> None:
         """The 应战 button lists the other players' open challenges."""
         guild = interaction.guild
         if guild is None:
@@ -994,7 +1009,7 @@ class RPSArena(commands.Cog):
         user_id = interaction.user.id
         async with self._lock(guild):
             data = await self.config.guild(guild).all()
-            if not await self._on_current_panel(interaction, data):
+            if not await self._on_current_panel(interaction, data, command=command):
                 return
             if _player_busy(data.get("matches") or {}, user_id):
                 await self._reply(interaction, "你已有对局正在进行，无法应战。")
@@ -1218,7 +1233,11 @@ class RPSArena(commands.Cog):
             if not self._unloaded:
                 await self._cancel_match(guild, match, "对局异常，押注已退还。")
 
-    async def _on_claim(self, interaction: discord.Interaction) -> None:
+    async def _on_claim(
+        self, interaction: discord.Interaction, command: bool = False
+    ) -> None:
+        if command:
+            await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         if guild is None:
             await self._reply(interaction, "只能在服务器中使用。")
@@ -1226,7 +1245,7 @@ class RPSArena(commands.Cog):
         reply = ""
         async with self._lock(guild):
             data = await self.config.guild(guild).all()
-            if not await self._on_current_panel(interaction, data):
+            if not await self._on_current_panel(interaction, data, command=command):
                 return
             # A global bank shares one balance per user, so the allowance is per user too.
             claim_cfg = (
@@ -1270,13 +1289,17 @@ class RPSArena(commands.Cog):
                         )
         await self._reply(interaction, reply)
 
-    async def _on_leaderboard(self, interaction: discord.Interaction) -> None:
+    async def _on_leaderboard(
+        self, interaction: discord.Interaction, command: bool = False
+    ) -> None:
+        if command:
+            await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         if guild is None:
             await self._reply(interaction, "只能在服务器中使用。")
             return
         data = await self.config.guild(guild).all()
-        if not await self._on_current_panel(interaction, data):
+        if not await self._on_current_panel(interaction, data, command=command):
             return
         rows = _standings(
             await self.config.all_members(guild), int(data.get("season") or 0)
@@ -1288,6 +1311,58 @@ class RPSArena(commands.Cog):
         else:
             lines.append(f"你的排名：{_rank_line(own + 1, *rows[own])}")
         await self._reply(interaction, "\n".join(lines))
+
+    async def _answer(self, ctx: commands.Context, text: str) -> None:
+        if ctx.interaction is None:
+            await ctx.send(text)
+        else:
+            await ctx.interaction.response.send_message(text, ephemeral=True)
+
+    async def _on_record(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        data = await self.config.guild(guild).all()
+        season = int(data.get("season") or 0)
+        member_cfg = self.config.member_from_ids(guild.id, ctx.author.id)
+        member_data = await member_cfg.all()
+        if int(member_data.get("season") or 0) == season:
+            rating = int(member_data.get("rating") or 0)
+            wins = int(member_data.get("wins") or 0)
+            losses = int(member_data.get("losses") or 0)
+        else:
+            rating = START_RATING
+            wins = 0
+            losses = 0
+        claim_cfg = (
+            self.config.user(ctx.author)
+            if await bank.is_global()
+            else member_cfg
+        )
+        claimed = int(await claim_cfg.claim_day() or 0) == _beijing_day(time.time())
+        await self._answer(
+            ctx,
+            f"本赛季积分 {rating} 分（{_tier(rating)}），{wins} 胜 {losses} 负。"
+            f"今日救济金：{'已领取' if claimed else '未领取'}。",
+        )
+
+    async def _cancel_challenge(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        token = None
+        async with self._lock(guild):
+            cfg = self.config.guild(guild)
+            pending = dict(await cfg.pending() or {})
+            for key, record in pending.items():
+                if int(record.get("challenger_id") or 0) == ctx.author.id:
+                    token = key
+                    break
+            if token is not None:
+                pending.pop(token)
+                await cfg.pending.set(pending)
+                self._challenges.pop((guild.id, token), None)
+        if token is None:
+            await self._answer(ctx, "你没有等待应战的挑战。")
+            return
+        await self._refresh(guild)
+        await self._answer(ctx, "已取消你的挑战。")
 
     async def _wait_round(
         self, round_: ThrowRound, deadline: float
@@ -1839,26 +1914,78 @@ class RPSArena(commands.Cog):
                 "押注暂时无法结清，天梯未关闭，请稍后重试。"
             )
 
-    @commands.hybrid_group(name="rpsarena", invoke_without_command=True)
-    async def rpsarena(self, ctx: commands.Context) -> None:
+    @commands.hybrid_group(name="猜拳天梯", invoke_without_command=True)
+    @commands.guild_only()
+    async def 猜拳天梯(self, ctx: commands.Context) -> None:
         """猜拳天梯：石头剪刀布排位赛。"""
-        await ctx.send_help()
+        await ctx.send("请使用子命令：排行榜、我的战绩、每日领取、挑战、应战、取消挑战。")
 
-    @rpsarena.command(name="open")
+    @猜拳天梯.command(name="排行榜")
+    async def 排行榜(self, ctx: commands.Context) -> None:
+        """查看排行榜。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await self._on_leaderboard(ctx.interaction, command=True)
+
+    @猜拳天梯.command(name="我的战绩")
+    async def 我的战绩(self, ctx: commands.Context) -> None:
+        """查看本赛季战绩与今日救济金状态。"""
+        await self._on_record(ctx)
+
+    @猜拳天梯.command(name="每日领取")
+    async def 每日领取(self, ctx: commands.Context) -> None:
+        """领取每日救济金。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await self._on_claim(ctx.interaction, command=True)
+
+    @猜拳天梯.command(name="挑战")
+    async def 挑战(self, ctx: commands.Context) -> None:
+        """发起挑战。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await self._on_challenge(ctx.interaction, command=True)
+
+    @猜拳天梯.command(name="应战")
+    async def 应战(self, ctx: commands.Context) -> None:
+        """应战他人的挑战。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await self._on_accept(ctx.interaction, command=True)
+
+    @猜拳天梯.command(name="取消挑战")
+    async def 取消挑战(self, ctx: commands.Context) -> None:
+        """取消自己等待应战的挑战。"""
+        await self._cancel_challenge(ctx)
+
+    @commands.hybrid_group(
+        name="猜拳天梯管理", invoke_without_command=True, aliases=["rpsarena"]
+    )
+    @commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    async def 猜拳天梯管理(self, ctx: commands.Context) -> None:
+        """猜拳天梯管理：管理员命令（管理员）。"""
+        await ctx.send("请使用子命令：开启、关闭、结算赛季、兑换码。")
+
+    @猜拳天梯管理.command(name="开启")
     @checks.admin_or_permissions(manage_guild=True)
-    async def rpsarena_open(self, ctx: commands.Context) -> None:
+    async def 开启(self, ctx: commands.Context) -> None:
         """开启猜拳天梯并发布面板（管理员）。"""
         await self._open(ctx)
 
-    @rpsarena.command(name="close")
+    @猜拳天梯管理.command(name="关闭")
     @checks.admin_or_permissions(manage_guild=True)
-    async def rpsarena_close(self, ctx: commands.Context) -> None:
+    async def 关闭(self, ctx: commands.Context) -> None:
         """关闭猜拳天梯，退还未结算的押注（管理员）。"""
         await self._close(ctx)
 
-    @rpsarena.command(name="settle")
+    @猜拳天梯管理.command(name="结算赛季")
     @checks.admin_or_permissions(manage_guild=True)
-    async def rpsarena_settle(self, ctx: commands.Context) -> None:
+    async def 结算赛季(self, ctx: commands.Context) -> None:
         """立即结算本赛季（管理员）。"""
         guild = ctx.guild
         if guild is None:
@@ -1867,9 +1994,11 @@ class RPSArena(commands.Cog):
             raise commands.UserFeedbackCheckFailure("对局进行中，无法结算。")
         await ctx.send("本赛季已结算。")
 
-    @rpsarena.command(name="code")
+    @猜拳天梯管理.command(name="兑换码")
     @checks.admin_or_permissions(manage_guild=True)
-    async def rpsarena_code(
+    @app_commands.rename(rank="名次", code="兑换码")
+    @app_commands.describe(rank="名次（1 到 10）", code="兑换码；省略则清空该名次")
+    async def 兑换码(
         self, ctx: commands.Context, rank: int, code: Optional[str] = None
     ) -> None:
         """追加或清空某名次的兑换码（管理员）。"""
