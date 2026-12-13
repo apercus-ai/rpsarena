@@ -324,6 +324,14 @@ def panel_description(*, running=0, amount=100, currency="credits"):
     return text
 
 
+def code_dm(code):
+    return (
+        "恭喜你成为今日黑暗决斗的王者！这是网关邀请码："
+        + code
+        + "\n注册网址 https://gateway.apercus.ai"
+    )
+
+
 async def wait_throw_view(interaction, player_id, timeout=5.0):
     import rpsarena
 
@@ -485,7 +493,7 @@ async def challenge_modal(player_id):
 async def submit_stake(player_id, raw, modal=None, wait=None):
     modal = modal or await challenge_modal(player_id)
     modal.stake._value = str(raw)
-    modal.wait._value = None if wait is None else str(wait)
+    modal.wait_minutes._value = None if wait is None else str(wait)
     inter = FakeInteraction(members[player_id])
     inter.message = None  # a modal-submit interaction carries no message
     await modal.on_submit(inter)
@@ -1411,10 +1419,10 @@ async def test_challenge_opens_stake_modal():
     assert modal.title == "发起挑战"
     assert len(modal.children) == 2
     assert all(isinstance(child, discord.ui.TextInput) for child in modal.children)
-    assert modal.wait.label == "等待时间（分钟）"
-    assert modal.wait.placeholder == "1 - 5，留空为 1"
-    assert modal.wait.max_length == 1
-    assert modal.wait.required is False
+    assert modal.wait_minutes.label == "等待时间（分钟）"
+    assert modal.wait_minutes.placeholder == "1 - 5，留空为 1"
+    assert modal.wait_minutes.max_length == 1
+    assert modal.wait_minutes.required is False
     assert (await state())["pending"] == {}
 
 
@@ -5358,6 +5366,8 @@ async def test_season_code_queue_hands_out_and_keeps_rest():
 
 
 async def test_code_removed_by_value_not_head():
+    # A legacy code under two ranks leaves both when it is delivered; the paid entry
+    # holds the season back until its DM has been attempted.
     await reset(balances={ALICE: 1250, BOB: 1000})
     await set_ranking(200, 1)(ALICE)
     cfg = cog.config.guild(guild)
@@ -5378,11 +5388,24 @@ async def test_code_removed_by_value_not_head():
         "恭喜你成为今日黑暗决斗的王者！这是网关邀请码：SHARED\n"
         "注册网址 https://gateway.apercus.ai"
     ]
+    assert members[ALICE].dms == []
+    assert (await state())["codes"] == {"1": ["FRESH"]}
+    assert (await state())["payouts"] == []
+    assert (await state())["season"] == 0
+
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+        del bot.get_user
     assert members[ALICE].dms == [
         "恭喜你成为今日黑暗决斗的王者！这是网关邀请码：FRESH\n"
         "注册网址 https://gateway.apercus.ai"
     ]
-    assert (await state())["codes"] == {"1": ["SHARED"]}
+    assert (await state())["codes"] == {}
+    assert (await state())["season"] == 1
 
 
 async def test_season_dm_recovery_sends_the_same_code_once():
@@ -5808,6 +5831,326 @@ async def test_closed_ladder_refuses_member_commands():
         assert await balance(ALICE) == 1000
 
 
+async def test_relief_deposit_after_credit_keeps_the_day():
+    import rpsarena
+
+    await reset(balances={ALICE: 4})
+    real_deposit = bank.deposit_credits
+
+    async def deposit(member, amount):
+        await real_deposit(member, amount)
+        raise RuntimeError("save failed after the credit")
+
+    bank.deposit_credits = deposit
+    try:
+        inter = await claim(ALICE)
+    finally:
+        bank.deposit_credits = real_deposit
+    assert await balance(ALICE) == 204
+    assert any("领取成功" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
+    inter = await claim(ALICE)
+    assert any("今天已经领过了" in text for text in texts(inter))
+    assert await balance(ALICE) == 204
+
+
+async def test_relief_deposit_before_credit_frees_the_day():
+    import rpsarena
+
+    await reset(balances={ALICE: 4})
+    real_deposit = bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("storage down")
+
+    bank.deposit_credits = deposit
+    try:
+        inter = await claim(ALICE)
+    finally:
+        bank.deposit_credits = real_deposit
+    assert await balance(ALICE) == 4
+    assert any("领取失败" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == 0
+    inter = await claim(ALICE)
+    assert any("领取成功" in text for text in texts(inter))
+    assert await balance(ALICE) == 204
+
+
+async def test_relief_unconfirmed_result_keeps_the_day():
+    import rpsarena
+
+    await reset(balances={ALICE: 4})
+    real_deposit = bank.deposit_credits
+    real_balance = bank.get_balance
+
+    async def deposit(member, amount):
+        await bank.set_balance(member, 100)
+        raise RuntimeError("storage down")
+
+    bank.deposit_credits = deposit
+    handler = capture_logs()
+    try:
+        inter = await claim(ALICE)
+    finally:
+        bank.deposit_credits = real_deposit
+        release_logs(handler)
+    assert any("无法确认" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
+    assert sum(1 for record in handler.records if "unconfirmed" in record.getMessage()) == 1
+    inter = await claim(ALICE)
+    assert any("今天已经领过了" in text for text in texts(inter))
+
+    await reset(balances={ALICE: 4})
+    failed = {"on": False}
+
+    async def failing_balance(member):
+        if failed["on"]:
+            raise RuntimeError("storage down")
+        return await real_balance(member)
+
+    async def failing_deposit(member, amount):
+        failed["on"] = True
+        raise RuntimeError("storage down")
+
+    bank.deposit_credits = failing_deposit
+    bank.get_balance = failing_balance
+    handler = capture_logs()
+    try:
+        inter = await claim(ALICE)
+    finally:
+        bank.deposit_credits = real_deposit
+        bank.get_balance = real_balance
+        release_logs(handler)
+    assert any("无法确认" in text for text in texts(inter))
+    assert await member_conf(ALICE).claim_day() == rpsarena._beijing_day(time.time())
+    assert sum(1 for record in handler.records if "unconfirmed" in record.getMessage()) == 1
+
+
+
+async def test_code_crash_after_deposit_before_dm():
+    import rpsarena
+
+    class Crash(BaseException):
+        pass
+
+    await reset(
+        balances={ALICE: 1000},
+        season=1,
+        season_end=int(time.time()) + 3600,
+        pool=750,
+        payouts=[
+            {"id": ALICE, "rank": 1, "amount": 250, "code": "CODE-ONE", "before": 1000}
+        ],
+        codes={"1": ["CODE-ONE"]},
+    )
+    real_dm = cog._dm_code
+
+    async def crash_dm(user_id, code):
+        raise Crash()
+
+    cog._dm_code = crash_dm
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        try:
+            await cog._season_tick()
+        except Crash:
+            pass
+    finally:
+        unpatch_guild_lookup()
+        cog._dm_code = real_dm
+    data = await state()
+    assert len(data["payouts"]) == 1
+    assert data["payouts"][0]["paid"] is True
+    assert data["codes"] == {"1": ["CODE-ONE"]}
+    assert members[ALICE].dms == []
+
+    fresh = rpsarena.RPSArena(bot)
+    patch_guild_lookup()
+    try:
+        await fresh._settle_season(guild)
+    finally:
+        unpatch_guild_lookup()
+        del bot.get_user
+    assert members[ALICE].dms == [code_dm("CODE-ONE")]
+    data = await state()
+    assert data["payouts"] == []
+    assert data["codes"] == {}
+    assert members[BOB].dms == []
+    await fresh._settle_season(guild)
+    assert members[ALICE].dms == [code_dm("CODE-ONE")]
+
+
+async def test_code_crash_after_dm_before_bookkeeping():
+    import rpsarena
+
+    class Crash(BaseException):
+        pass
+
+    await reset(
+        balances={ALICE: 1000},
+        season=1,
+        season_end=int(time.time()) + 3600,
+        pool=750,
+        payouts=[
+            {"id": ALICE, "rank": 1, "amount": 250, "code": "CODE-ONE", "before": 1000}
+        ],
+        codes={"1": ["CODE-ONE"]},
+    )
+    real_drop = cog._drop_delivery
+
+    async def crash_drop(guild_, entry, code):
+        raise Crash()
+
+    cog._drop_delivery = crash_drop
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        try:
+            await cog._season_tick()
+        except Crash:
+            pass
+    finally:
+        unpatch_guild_lookup()
+        cog._drop_delivery = real_drop
+    assert members[ALICE].dms == [code_dm("CODE-ONE")]
+    data = await state()
+    assert len(data["payouts"]) == 1
+    assert data["payouts"][0]["paid"] is True
+    assert data["codes"] == {"1": ["CODE-ONE"]}
+
+    fresh = rpsarena.RPSArena(bot)
+    patch_guild_lookup()
+    try:
+        await fresh._settle_season(guild)
+    finally:
+        unpatch_guild_lookup()
+        del bot.get_user
+    assert members[ALICE].dms == [code_dm("CODE-ONE"), code_dm("CODE-ONE")]
+    data = await state()
+    assert data["payouts"] == []
+    assert data["codes"] == {}
+    assert members[BOB].dms == []
+    await fresh._settle_season(guild)
+    assert len(members[ALICE].dms) == 2
+
+
+async def test_admin_settlement_during_dm_loop_promises_nothing_twice():
+    await reset(balances={ALICE: 1000, BOB: 1000})
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(180, 1)(BOB)
+    cfg = cog.config.guild(guild)
+    await cfg.pool.set(100)
+    await cfg.codes.set({"1": ["CODE-A"], "2": ["CODE-B"]})
+    await cfg.season_end.set(int(time.time()) - 1)
+    real_dm = cog._dm_code
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    gate = {"first": True}
+
+    async def paused_dm(user_id, code):
+        if gate["first"]:
+            gate["first"] = False
+            reached.set()
+            await release.wait()
+        return await real_dm(user_id, code)
+
+    cog._dm_code = paused_dm
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    first = asyncio.create_task(cog._settle_season(guild))
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        await cog._settle_season(guild)
+        release.set()
+        await asyncio.wait_for(first, 5)
+    finally:
+        unpatch_guild_lookup()
+        cog._dm_code = real_dm
+    data = await state()
+    assert data["season"] == 1
+    assert data["payouts"] == []
+    assert data["codes"] == {}
+    assert members[ALICE].dms == [code_dm("CODE-A")] * 2
+    assert members[BOB].dms == [code_dm("CODE-B")] * 2
+
+
+async def test_code_failed_bookkeeping_write_continues():
+    import rpsarena
+
+    await reset(balances={ALICE: 1000, BOB: 1000})
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(180, 1)(BOB)
+    cfg = cog.config.guild(guild)
+    await cfg.pool.set(100)
+    await cfg.codes.set({"1": ["CODE-A"], "2": ["CODE-B"]})
+    await cfg.season_end.set(int(time.time()) - 1)
+    real_drop = cog._drop_delivery
+    calls = []
+
+    async def failing_drop(guild_, entry, code):
+        calls.append(code)
+        if code == "CODE-A":
+            raise RuntimeError("storage down")
+        return await real_drop(guild_, entry, code)
+
+    cog._drop_delivery = failing_drop
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+        cog._drop_delivery = real_drop
+        del bot.get_user
+    assert calls == ["CODE-A", "CODE-B"]
+    assert members[ALICE].dms == [code_dm("CODE-A")]
+    assert members[BOB].dms == [code_dm("CODE-B")]
+    data = await state()
+    assert data["season"] == 1
+    assert data["codes"] == {"1": ["CODE-A"]}
+    assert len(data["payouts"]) == 1
+    assert data["payouts"][0]["paid"] is True
+    assert channel.sent
+
+    fresh = rpsarena.RPSArena(bot)
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        await fresh._settle_season(guild)
+    finally:
+        unpatch_guild_lookup()
+        del bot.get_user
+    assert members[ALICE].dms == [code_dm("CODE-A"), code_dm("CODE-A")]
+    data = await state()
+    assert data["payouts"] == []
+    assert data["codes"] == {}
+
+
+async def test_paid_entry_is_not_deposited_again():
+    await reset(
+        balances={ALICE: 1250},
+        season=1,
+        season_end=int(time.time()) + 3600,
+        pool=750,
+        payouts=[
+            {
+                "id": ALICE,
+                "rank": 1,
+                "amount": 250,
+                "code": "",
+                "before": 1000,
+                "paid": True,
+            }
+        ],
+    )
+    await cog._settle_season(guild)
+    assert await balance(ALICE) == 1250
+    assert (await state())["payouts"] == []
+    assert (await state())["season"] == 1
+
+
+
 TESTS = (
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
@@ -5982,6 +6325,14 @@ TESTS = (
     test_admin_gate_and_pipeline,
     test_stale_stake_modal_after_reopen,
     test_closed_ladder_refuses_member_commands,
+    test_relief_deposit_after_credit_keeps_the_day,
+    test_relief_deposit_before_credit_frees_the_day,
+    test_relief_unconfirmed_result_keeps_the_day,
+    test_code_crash_after_deposit_before_dm,
+    test_code_crash_after_dm_before_bookkeeping,
+    test_admin_settlement_during_dm_loop_promises_nothing_twice,
+    test_code_failed_bookkeeping_write_continues,
+    test_paid_entry_is_not_deposited_again,
 )
 
 

@@ -126,7 +126,7 @@ class StakeModal(discord.ui.Modal, title="发起挑战"):
         placeholder=f"{STAKE_MIN} - {STAKE_MAX}",
         max_length=len(str(STAKE_MAX)),
     )
-    wait = discord.ui.TextInput(
+    wait_minutes = discord.ui.TextInput(
         label="等待时间（分钟）",
         placeholder="1 - 5，留空为 1",
         max_length=1,
@@ -142,7 +142,7 @@ class StakeModal(discord.ui.Modal, title="发起挑战"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         # A modal-submit interaction has no message, so the panel id is captured on press.
         await self.cog._on_stake(
-            interaction, self.stake.value, self.wait.value, self.panel_id
+            interaction, self.stake.value, self.wait_minutes.value, self.panel_id
         )
 
 
@@ -1280,8 +1280,30 @@ class RPSArena(commands.Cog):
                             interaction.user.id,
                             guild.id,
                         )
-                        await claim_cfg.claim_day.set(last)
-                        reply = "领取失败，请稍后再试。"
+                        try:
+                            now = await bank.get_balance(interaction.user)
+                        except Exception:
+                            now = None
+                        if now is not None and now == balance + DAILY_CREDITS:
+                            # The credit landed before the save failed: keep the day marked.
+                            reply = (
+                                f"领取成功：+{DAILY_CREDITS} {currency}，当前余额 {now}。"
+                            )
+                        elif now == balance:
+                            await claim_cfg.claim_day.set(last)
+                            reply = "领取失败，请稍后再试。"
+                        else:
+                            log.error(
+                                "rpsarena: daily claim of %s in guild %s is unconfirmed "
+                                "(before %s, now %s); keeping the day marked",
+                                interaction.user.id,
+                                guild.id,
+                                balance,
+                                now,
+                            )
+                            reply = (
+                                "领取结果暂时无法确认，请稍后查看余额；若未到账，请联系管理员。"
+                            )
                     else:
                         new_balance = await bank.get_balance(interaction.user)
                         reply = (
@@ -1611,9 +1633,10 @@ class RPSArena(commands.Cog):
             await cfg.pool.set(int(await cfg.pool() or 0) + amount)
 
     async def _pay_payouts(self, guild: discord.Guild, entries):
-        """Pay and clear stored payout entries. The caller holds the guild lock.
-        Returns the paid rows, the codes to DM once the lock is released, the summary
-        notes, and whether every entry was cleared."""
+        """Pay stored payout entries. The caller holds the guild lock.
+        An entry with a code stays, marked paid, until its DM is attempted; an entry
+        without a code is cleared here. Returns the paid rows, the codes to DM once the
+        lock is released, the summary notes, and whether every entry was cleared."""
         cfg = self.config.guild(guild)
         currency = await bank.get_currency_name(guild)
         remaining = [dict(entry) for entry in entries]
@@ -1629,13 +1652,28 @@ class RPSArena(commands.Cog):
             code = str(entry.get("code") or "")
             before = int(entry.get("before") or 0)
             member = _bank_member(guild, player_id)
+            if entry.get("paid"):
+                # The prize is already in the balance; only the code is still owed.
+                paid.append((rank, player_id, amount))
+                if code:
+                    codes.append((player_id, rank, code, entry))
+                    index += 1
+                    continue
+                remaining.pop(index)
+                await cfg.payouts.set(remaining)
+                continue
             if entry.get("paying"):
                 now = await bank.get_balance(member)
                 if now == before + amount:
                     # Paid before the crash; the row and the code are still owed.
                     paid.append((rank, player_id, amount))
                     if code:
-                        codes.append((player_id, rank, code))
+                        entry = {**entry, "paid": True}
+                        remaining[index] = entry
+                        await cfg.payouts.set(remaining)
+                        codes.append((player_id, rank, code, entry))
+                        index += 1
+                        continue
                     remaining.pop(index)
                     await cfg.payouts.set(remaining)
                     continue
@@ -1678,25 +1716,46 @@ class RPSArena(commands.Cog):
                     continue  # leave it for the next attempt
             paid.append((rank, player_id, amount))
             if code:
-                codes.append((player_id, rank, code))
+                # Keep the entry until the DM is attempted; the code leaves with it.
+                entry = {**entry, "paid": True}
+                remaining[index] = entry
+                await cfg.payouts.set(remaining)
+                codes.append((player_id, rank, code, entry))
+                index += 1
+                continue
             remaining.pop(index)
             await cfg.payouts.set(remaining)
         return paid, codes, notes, not remaining
 
-    async def _drop_code(self, guild: discord.Guild, rank: int, code: str) -> None:
-        """Forget one delivered or failed code by value, under the guild lock."""
+    async def _drop_delivery(
+        self, guild: discord.Guild, entry: dict, code: str
+    ) -> None:
+        """Remove one delivered or failed delivery and its code in one write."""
+        player_id = int(entry.get("id") or 0)
+        rank = int(entry.get("rank") or 0)
         async with self._lock(guild):
             cfg = self.config.guild(guild)
-            codes = dict(await cfg.codes() or {})
-            queue = _code_queue(codes.get(str(rank)))
-            if code not in queue:
-                return
-            queue.remove(code)
-            if queue:
-                codes[str(rank)] = queue
-            else:
-                codes.pop(str(rank), None)
-            await cfg.codes.set(codes)
+            fresh = await cfg.all()
+            payouts = [
+                item
+                for item in (fresh.get("payouts") or [])
+                if not (
+                    int(item.get("id") or 0) == player_id
+                    and int(item.get("rank") or 0) == rank
+                    and str(item.get("code") or "") == code
+                )
+            ]
+            codes = dict(fresh.get("codes") or {})
+            for key in list(codes):
+                queue = _code_queue(codes.get(key))
+                if code in queue:
+                    while code in queue:
+                        queue.remove(code)
+                    if queue:
+                        codes[key] = queue
+                    else:
+                        codes.pop(key, None)
+            await cfg.set({**fresh, "payouts": payouts, "codes": codes})
 
     async def _settle_season(
         self, guild: discord.Guild, *, force: bool = False, now: Optional[float] = None
@@ -1731,7 +1790,7 @@ class RPSArena(commands.Cog):
                 season = int(data.get("season") or 0)
                 pool = int(data.get("pool") or 0)
                 codes = data.get("codes") or {}
-                scheduled = {code for _, _, code in deliveries}
+                scheduled = {code for _, _, code, _ in deliveries}
                 payouts = []
                 members = await self.config.all_members(guild)
                 for index, row in enumerate(_standings(members, season)[: len(PRIZES)]):
@@ -1783,21 +1842,32 @@ class RPSArena(commands.Cog):
                 rows.extend(paid)
                 deliveries.extend(delivered_codes)
                 notes.extend(failed_notes)
-        for player_id, rank, code in deliveries:
+        for player_id, rank, code, entry in deliveries:
             try:
                 await self._dm_code(player_id, code)
-            except Exception:
+            except Exception as exc:
                 log.warning(
-                    "rpsarena: reward code %s for rank %s could not be DM'd to %s",
+                    "rpsarena: reward code %s for rank %s could not be DM'd to %s "
+                    "in guild %s: %s",
                     code,
                     rank,
                     player_id,
+                    guild.id,
+                    exc,
                 )
                 notes.append(
                     f"<@{player_id}> 的兑换码因无法私信而未送达，请管理员对照日志手动补发"
                 )
             # Single-use either way: a failed one must not go to the next winner.
-            await self._drop_code(guild, rank, code)
+            # A failed write leaves the entry for the next tick; the loop goes on.
+            try:
+                await self._drop_delivery(guild, entry, code)
+            except Exception:
+                log.exception(
+                    "rpsarena: could not clear the delivered reward code %s in guild %s",
+                    code,
+                    guild.id,
+                )
         currency = await bank.get_currency_name(guild)
         lines = [
             f"{rank}. <@{player_id}> — {amount} {currency}"
