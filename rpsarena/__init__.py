@@ -16,6 +16,7 @@ from redbot.core.bot import Red
 log = logging.getLogger("red.rpsarena")
 
 ACCEPT_TIMEOUT = 60
+WAIT_UNIT = 60
 THROW_TIMEOUT = 20.0
 MAX_TIES = 3
 STAKE_MIN = 5
@@ -27,6 +28,11 @@ PRIZES = [25, 18, 14, 11, 9, 8, 6, 4, 3, 2]
 CODE_MESSAGE = (
     "恭喜你成为今日黑暗决斗的王者！这是网关邀请码：{code}\n"
     "注册网址 https://gateway.apercus.ai"
+)
+STORY_MESSAGE = (
+    "你来到桃桃市，身上只有 {amount} {currency}。\n"
+    "巷子深处有家地下赌场。\n"
+    "你决定进去一展身手。今天的黑暗决斗王者，会是你吗？"
 )
 DAY = 86400
 BEIJING_OFFSET = 8 * 3600
@@ -50,6 +56,13 @@ def _tier(rating: int) -> str:
 
 def _beijing_day(ts: float) -> int:
     return (int(ts) + BEIJING_OFFSET) // DAY
+
+
+def _code_queue(value) -> List[str]:
+    """A stored string is the old one-code shape; a stored list is the queue."""
+    if isinstance(value, str):
+        return [value] if value else []
+    return list(value or [])
 
 
 def _next_boundary(now: Optional[float] = None) -> int:
@@ -112,6 +125,12 @@ class StakeModal(discord.ui.Modal, title="发起挑战"):
         placeholder=f"{STAKE_MIN} - {STAKE_MAX}",
         max_length=len(str(STAKE_MAX)),
     )
+    wait = discord.ui.TextInput(
+        label="等待时间（分钟）",
+        placeholder="1 - 5，留空为 1",
+        max_length=1,
+        required=False,
+    )
 
     def __init__(self, cog: "RPSArena", guild: discord.Guild, panel_id: int) -> None:
         super().__init__()
@@ -121,7 +140,9 @@ class StakeModal(discord.ui.Modal, title="发起挑战"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         # A modal-submit interaction has no message, so the panel id is captured on press.
-        await self.cog._on_stake(interaction, self.stake.value, self.panel_id)
+        await self.cog._on_stake(
+            interaction, self.stake.value, self.wait.value, self.panel_id
+        )
 
 
 class ThrowView(discord.ui.View):
@@ -373,7 +394,7 @@ class RPSArena(commands.Cog):
 
     async def _embed(self, guild: discord.Guild, data: dict) -> discord.Embed:
         currency = await bank.get_currency_name(guild)
-        embed = discord.Embed(title="猜拳天梯", color=discord.Color.gold())
+        embed = discord.Embed(title="桃桃市 · 地下赌场", color=discord.Color.gold())
         rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
         top = f"<@{rows[0][0]}> {rows[0][1]} 分 {_tier(rows[0][1])}" if rows else "虚位以待"
         embed.add_field(name="榜首", value=top, inline=True)
@@ -381,8 +402,11 @@ class RPSArena(commands.Cog):
             name="奖池", value=f"{int(data.get('pool') or 0)} {currency}", inline=True
         )
         embed.add_field(
-            name="每日领取",
-            value=f"{DAILY_CREDITS} {currency}（每天 00:00 北京时间刷新）",
+            name="救济金",
+            value=(
+                f"余额低于 {STAKE_MIN} {currency} 时可领 {DAILY_CREDITS} {currency}"
+                "（每天 00:00 北京时间刷新）"
+            ),
             inline=True,
         )
         embed.add_field(
@@ -390,21 +414,26 @@ class RPSArena(commands.Cog):
             value=(
                 "三局两胜，每局 20 秒内出拳；双方押相同赌注，"
                 "胜者拿走 90%，另外 10% 进入奖池；每天 00:00（北京时间）按排名发放；"
-                f"每人每天可领取 {DAILY_CREDITS} {currency}。"
+                f"余额低于 {STAKE_MIN} {currency} 时可领取 {DAILY_CREDITS} {currency}。"
             ),
             inline=False,
         )
+        description = STORY_MESSAGE.format(
+            amount=await bank.get_default_balance(guild), currency=currency
+        )
         if data.get("matches"):
-            embed.description = f"进行中 {len(data['matches'])} 局"
+            description += f"\n\n进行中 {len(data['matches'])} 局"
+        embed.description = description
         pending = list((data.get("pending") or {}).items())
         if pending:
             pending.sort(key=lambda item: float(item[1].get("at") or 0), reverse=True)
             lines = [
-                f"<@{int(record.get('challenger_id') or 0)}> 押注 {int(record.get('stake') or 0)}"
+                f"<@{int(record.get('challenger_id') or 0)}> 押注 "
+                f"{int(record.get('stake') or 0)}，<t:{int(float(record.get('at') or 0)) + int(record.get('wait') or WAIT_UNIT)}:R>截止"
                 for _, record in pending[:10]
             ]
             if len(pending) > 10:
-                lines.append(f"等 {len(pending) - 10} 人")
+                lines.append(f"共 {len(pending)} 人")
             embed.add_field(name="等待应战", value="\n".join(lines), inline=False)
         return embed
 
@@ -848,10 +877,10 @@ class RPSArena(commands.Cog):
         )
         self._match_messages.pop(token, None)
 
-    async def _expire(self, guild: discord.Guild, token: str) -> None:
+    async def _expire(self, guild: discord.Guild, token: str, wait: int) -> None:
         guild_id = guild.id
         try:
-            await asyncio.sleep(ACCEPT_TIMEOUT)
+            await asyncio.sleep(wait)
             cfg = self.config.guild(guild)
             async with self._lock(guild):
                 data = await cfg.all()
@@ -896,7 +925,7 @@ class RPSArena(commands.Cog):
             await self._reply(interaction, "无法打开押注窗口，请重试。")
 
     async def _on_stake(
-        self, interaction: discord.Interaction, raw: str, panel_id: int
+        self, interaction: discord.Interaction, raw: str, raw_wait: str, panel_id: int
     ) -> None:
         guild = interaction.guild
         if guild is None:
@@ -910,6 +939,14 @@ class RPSArena(commands.Cog):
             )
             return
         stake = int(text)
+        wait_text = (raw_wait or "").strip()
+        if wait_text:
+            if not wait_text.isdecimal() or not 1 <= int(wait_text) <= 5:
+                await self._reply(interaction, "等待时间必须是 1 到 5 之间的整数分钟。")
+                return
+            wait = int(wait_text) * WAIT_UNIT
+        else:
+            wait = WAIT_UNIT
         cfg = self.config.guild(guild)
         async with self._lock(guild):
             data = await cfg.all()
@@ -937,11 +974,14 @@ class RPSArena(commands.Cog):
             pending[token] = {
                 "challenger_id": interaction.user.id,
                 "stake": stake,
+                "wait": wait,
                 "at": time.time(),
             }
             await cfg.pending.set(pending)
             self._challenges[(guild.id, token)] = interaction
-            self._expiry[(guild.id, token)] = asyncio.create_task(self._expire(guild, token))
+            self._expiry[(guild.id, token)] = asyncio.create_task(
+                self._expire(guild, token, wait)
+            )
         await self._reply(interaction, "挑战已发起，等待对方应战。")
         await self._refresh(guild)
 
@@ -1200,8 +1240,15 @@ class RPSArena(commands.Cog):
                 reply = "今天已经领过了，北京时间 00:00 后可以再领。"
             else:
                 balance = await bank.get_balance(interaction.user)
+                currency = await bank.get_currency_name(guild)
                 max_balance = await bank.get_max_balance(guild)
-                if max_balance and balance + DAILY_CREDITS > max_balance:
+                if balance >= STAKE_MIN:
+                    # Relief only reaches a member who could not afford the minimum stake.
+                    reply = (
+                        f"救济金只在余额低于 {STAKE_MIN} {currency} 时可领，"
+                        f"你当前的余额是 {balance} {currency}。"
+                    )
+                elif max_balance and balance + DAILY_CREDITS > max_balance:
                     reply = "余额将超过上限，无法领取。"
                 else:
                     # Mark first, so a crash can never pay this day twice.
@@ -1217,7 +1264,6 @@ class RPSArena(commands.Cog):
                         await claim_cfg.claim_day.set(last)
                         reply = "领取失败，请稍后再试。"
                     else:
-                        currency = await bank.get_currency_name(guild)
                         new_balance = await bank.get_balance(interaction.user)
                         reply = (
                             f"领取成功：+{DAILY_CREDITS} {currency}，当前余额 {new_balance}。"
@@ -1562,6 +1608,21 @@ class RPSArena(commands.Cog):
             await cfg.payouts.set(remaining)
         return paid, codes, notes, not remaining
 
+    async def _drop_code(self, guild: discord.Guild, rank: int, code: str) -> None:
+        """Forget one delivered or failed code by value, under the guild lock."""
+        async with self._lock(guild):
+            cfg = self.config.guild(guild)
+            codes = dict(await cfg.codes() or {})
+            queue = _code_queue(codes.get(str(rank)))
+            if code not in queue:
+                return
+            queue.remove(code)
+            if queue:
+                codes[str(rank)] = queue
+            else:
+                codes.pop(str(rank), None)
+            await cfg.codes.set(codes)
+
     async def _settle_season(
         self, guild: discord.Guild, *, force: bool = False, now: Optional[float] = None
     ) -> bool:
@@ -1572,7 +1633,6 @@ class RPSArena(commands.Cog):
         rows = []
         deliveries = []
         notes = []
-        dm_failed = 0
         started = False
         async with self._lock(guild):
             data = await cfg.all()
@@ -1602,9 +1662,16 @@ class RPSArena(commands.Cog):
                 for index, row in enumerate(_standings(members, season)[: len(PRIZES)]):
                     rank = index + 1
                     amount = pool * PRIZES[index] // 100
-                    code = str(codes.get(str(rank)) or "")
-                    if code in scheduled:
-                        code = ""  # already promised to this run's winner: never reused
+                    code = next(
+                        (
+                            candidate
+                            for candidate in _code_queue(codes.get(str(rank)))
+                            if candidate not in scheduled
+                        ),
+                        "",
+                    )
+                    if code:
+                        scheduled.add(code)  # never promised twice in one run
                     if amount == 0 and not code:
                         continue
                     before = await bank.get_balance(_bank_member(guild, row[0]))
@@ -1629,8 +1696,11 @@ class RPSArena(commands.Cog):
                         "season": int(fresh.get("season") or 0) + 1,
                         "season_end": _next_boundary(current),
                         "payouts": payouts,
+                        # An open challenge belongs to the season it was made in.
+                        "pending": {},
                     }
                 )
+                self._forget_challenges(guild.id)
                 started = True
                 paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
                     guild, payouts
@@ -1642,13 +1712,17 @@ class RPSArena(commands.Cog):
             try:
                 await self._dm_code(player_id, code)
             except Exception:
-                log.exception("rpsarena: could not DM the reward code to %s", player_id)
-                dm_failed += 1
-            else:
-                # A reward code is single-use: forget it once it reached its winner.
-                pending_codes = dict(await cfg.codes())
-                if pending_codes.pop(str(rank), None) is not None:
-                    await cfg.codes.set(pending_codes)
+                log.warning(
+                    "rpsarena: reward code %s for rank %s could not be DM'd to %s",
+                    code,
+                    rank,
+                    player_id,
+                )
+                notes.append(
+                    f"<@{player_id}> 的兑换码因无法私信而未送达，请管理员对照日志手动补发"
+                )
+            # Single-use either way: a failed one must not go to the next winner.
+            await self._drop_code(guild, rank, code)
         currency = await bank.get_currency_name(guild)
         lines = [
             f"{rank}. <@{player_id}> — {amount} {currency}"
@@ -1657,10 +1731,6 @@ class RPSArena(commands.Cog):
         lines.extend(notes)
         if started:
             lines.append("新赛季开始，积分已重置")
-        if dm_failed:
-            lines.append(
-                f"有 {dm_failed} 个兑换码因无法私信而未送达，请管理员手动补发"
-            )
         if lines:
             data = await cfg.all()
             channel = self._panel_channel(guild, data)
@@ -1802,22 +1872,28 @@ class RPSArena(commands.Cog):
     async def rpsarena_code(
         self, ctx: commands.Context, rank: int, code: Optional[str] = None
     ) -> None:
-        """设置或清除某名次的兑换码（管理员）。"""
+        """追加或清空某名次的兑换码（管理员）。"""
         guild = ctx.guild
         if guild is None:
             raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
         if rank < 1 or rank > len(PRIZES):
             raise commands.UserFeedbackCheckFailure(f"名次必须在 1 到 {len(PRIZES)} 之间。")
         cfg = self.config.guild(guild)
-        codes = dict(await cfg.codes())
-        if code is None:
-            codes.pop(str(rank), None)
-            await cfg.codes.set(codes)
-            await ctx.send(f"已清除第 {rank} 名的兑换码。")
-        else:
-            codes[str(rank)] = code
-            await cfg.codes.set(codes)
-            await ctx.send(f"已设置第 {rank} 名的兑换码。")
+        async with self._lock(guild):
+            codes = dict(await cfg.codes() or {})
+            if code is None:
+                codes.pop(str(rank), None)
+                await cfg.codes.set(codes)
+                reply = f"已清除第 {rank} 名的兑换码。"
+            elif any(code in _code_queue(value) for value in codes.values()):
+                reply = "该兑换码已在队列中。"
+            else:
+                queue = _code_queue(codes.get(str(rank)))
+                queue.append(code)
+                codes[str(rank)] = queue
+                await cfg.codes.set(codes)
+                reply = f"已加入第 {rank} 名的兑换码，当前存有 {len(queue)} 个"
+        await ctx.send(reply)
 
 
 async def setup(bot: Red) -> None:
