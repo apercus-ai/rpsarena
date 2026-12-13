@@ -1887,7 +1887,7 @@ async def test_season_code_is_dmed_to_the_right_player():
     finally:
         unpatch_guild_lookup()
         del bot.get_user
-    assert members[ALICE].dms == ["猜拳天梯第 1 名奖励兑换码：CODE-ONE"]
+    assert members[ALICE].dms == ["恭喜你成为今日黑暗决斗的王者！这是网关邀请码：CODE-ONE\n注册网址 https://gateway.apercus.ai"]
     assert members[BOB].dms == []
     assert await balance(ALICE) == 1025
     assert await balance(BOB) == 1018
@@ -2635,7 +2635,7 @@ async def test_already_paid_payout_still_dms_its_code():
     finally:
         unpatch_guild_lookup()
         del bot.get_user
-    assert members[ALICE].dms == ["猜拳天梯第 1 名奖励兑换码：CODE-ONE"]
+    assert members[ALICE].dms == ["恭喜你成为今日黑暗决斗的王者！这是网关邀请码：CODE-ONE\n注册网址 https://gateway.apercus.ai"]
     assert await balance(ALICE) == 1250
     data = await state()
     assert data["payouts"] == []
@@ -2705,7 +2705,7 @@ async def test_delivered_code_is_single_use():
     finally:
         unpatch_guild_lookup()
         del bot.get_user
-    assert members[ALICE].dms == ["猜拳天梯第 1 名奖励兑换码：CODE-ONE"]
+    assert members[ALICE].dms == ["恭喜你成为今日黑暗决斗的王者！这是网关邀请码：CODE-ONE\n注册网址 https://gateway.apercus.ai"]
     assert await cfg.codes() == {}
 
     members[ALICE].dms.clear()

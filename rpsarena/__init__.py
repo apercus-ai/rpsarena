@@ -22,6 +22,10 @@ STAKE_MIN = 5
 STAKE_MAX = 20
 DAILY_CREDITS = 200
 PRIZES = [25, 18, 14, 11, 9, 8, 6, 4, 3, 2]
+CODE_MESSAGE = (
+    "恭喜你成为今日黑暗决斗的王者！这是网关邀请码：{code}\n"
+    "注册网址 https://gateway.apercus.ai"
+)
 DAY = 86400
 BEIJING_OFFSET = 8 * 3600
 
@@ -1467,11 +1471,11 @@ class RPSArena(commands.Cog):
         else:
             await self._cancel_match(guild, match, result)
 
-    async def _dm_code(self, user_id: int, rank: int, code: str) -> None:
+    async def _dm_code(self, user_id: int, code: str) -> None:
         user = self.bot.get_user(user_id)
         if user is None:
             user = await self.bot.fetch_user(user_id)
-        await user.send(f"猜拳天梯第 {rank} 名奖励兑换码：{code}")
+        await user.send(CODE_MESSAGE.format(code=code))
 
     async def _return_to_pool(self, guild: discord.Guild, amount: int) -> None:
         if amount:
@@ -1629,7 +1633,7 @@ class RPSArena(commands.Cog):
                 notes.extend(failed_notes)
         for player_id, rank, code in deliveries:
             try:
-                await self._dm_code(player_id, rank, code)
+                await self._dm_code(player_id, code)
             except Exception:
                 log.exception("rpsarena: could not DM the reward code to %s", player_id)
                 dm_failed += 1
