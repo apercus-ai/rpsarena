@@ -16,7 +16,7 @@
 ## 环境要求
 
 - [Red-DiscordBot](https://github.com/Cog-Creators/Red-DiscordBot) 3.5 或更高，Python 3.8.1 或更高。
-- 机器人在面板所在频道需要“发送消息”和“嵌入链接”权限。
+- 机器人在面板所在频道需要“发送消息”“嵌入链接”和“读取消息历史”权限。
 - 货币名称、初始余额和余额上限沿用 Red bank 的设置。
 
 ## 安装
@@ -24,12 +24,14 @@
 用 Red 自带的 Downloader，在 Discord 里执行：
 
 ```
-[p]repo add apercus-ai/rpsarena
+[p]repo add rpsarena https://github.com/apercus-ai/rpsarena
 [p]cog install rpsarena rpsarena
 [p]load rpsarena
 ```
 
 也可以手动安装：把本仓库的 `rpsarena` 文件夹复制到 Red 数据目录下的 `cogs` 目录里，必须直接放在 `cogs` 下，然后执行 `[p]load rpsarena`。
+
+还没有运行过 Red 的话，从零开始的所有步骤见[部署指南](DEPLOY.md)。
 
 ## 首次设置
 
@@ -38,7 +40,13 @@
 [p]bankset registeramount 1000    新账户的初始余额，只对之后新建的账户生效
 ```
 
-Red 自带的 `[p]payday` 默认每 5 分钟可领 120，会和每日额度叠加。不用老虎机可以 `[p]unload economy`；想保留就把间隔调长，例如 `[p]economyset paydaytime 9999d`。
+Red 自带的 `[p]payday` 默认每 5 分钟可领 120，会和每日额度叠加，把间隔调长即可：
+
+```
+[p]economyset paydaytime 9999d
+```
+
+不要为了关掉它去卸载 Economy 模块：查余额的 `[p]bank balance` 等命令也在这个模块里。
 
 ## 怎么玩
 
