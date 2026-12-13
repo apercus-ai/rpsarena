@@ -284,6 +284,13 @@ def field_value(name):
     return next(field.value for field in panel_message.embed.fields if field.name == name)
 
 
+def pending_field():
+    return next(
+        (field for field in panel_message.embed.fields if field.name == "等待应战"),
+        None,
+    )
+
+
 async def wait_throw_view(interaction, player_id, timeout=5.0):
     import rpsarena
 
@@ -350,7 +357,7 @@ async def reset(*, balances=None, **overrides):
 
     for member_id in members:
         mcfg = member_conf(member_id)
-        await mcfg.rating.set(1000)
+        await mcfg.rating.set(0)
         await mcfg.wins.set(0)
         await mcfg.losses.set(0)
         await mcfg.season.set(0)
@@ -624,9 +631,8 @@ async def test_two_zero_sweep_settles_once():
     data = await state()
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
-    assert await member_conf(ALICE).rating() == 984
-    assert await member_conf(BOB).rating() == 1016
-    assert 984 + 1016 == 2000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 16
     assert await member_conf(ALICE).losses() == 1
     assert await member_conf(BOB).wins() == 1
     assert data["matches"] == {}
@@ -636,34 +642,34 @@ async def test_two_zero_sweep_settles_once():
     assert panel_message.embed.description is None
     final = message.embed.description
     assert "以 2:0 战胜" in final
-    assert f"<@{BOB}> +16 分，<@{ALICE}> -16 分" in final
+    assert f"<@{BOB}> +16 分，<@{ALICE}> 0 分" in final
     assert f"赢得 18 credits，2 进入奖池" in final
 
 
 async def test_strong_win_gains_less_than_upset():
     await reset()
-    await member_conf(BOB).rating.set(1400)
+    await member_conf(BOB).rating.set(400)
     challenge_inter = await challenge(ALICE)
     task, accept_inter = await accept_start(BOB)
     await play_rounds(
         challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
     )
     await asyncio.wait_for(task, 5)
-    assert await member_conf(BOB).rating() == 1403
-    assert await member_conf(ALICE).rating() == 997
+    assert await member_conf(BOB).rating() == 403
+    assert await member_conf(ALICE).rating() == 0
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
 
     await reset()
-    await member_conf(BOB).rating.set(1400)
+    await member_conf(BOB).rating.set(400)
     challenge_inter = await challenge(ALICE)
     task, accept_inter = await accept_start(BOB)
     await play_rounds(
         challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
     )
     await asyncio.wait_for(task, 5)
-    assert await member_conf(ALICE).rating() == 1029
-    assert await member_conf(BOB).rating() == 1371
+    assert await member_conf(ALICE).rating() == 29
+    assert await member_conf(BOB).rating() == 371
     # The pot pays the same either way; only the Elo delta depends on the rating gap, so the
     # upset moves the ladder far more than the favourite's win did.
     assert await balance(ALICE) == 1008
@@ -686,8 +692,8 @@ async def test_two_one_settles_once_and_withdraws_one_stake():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert await member_conf(ALICE).wins() == 1
     assert await member_conf(BOB).losses() == 1
     assert (await state())["matches"] == {}
@@ -705,7 +711,7 @@ async def test_tie_does_not_count_and_match_continues():
     await wait_description(message, "第 1 局平局，重新开始。")
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
     await play_rounds(
         challenge_inter,
         accept_inter,
@@ -716,8 +722,8 @@ async def test_tie_does_not_count_and_match_continues():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert await member_conf(ALICE).wins() == 1
     assert await member_conf(BOB).losses() == 1
     assert "以 2:1 战胜" in message.embed.description
@@ -736,8 +742,8 @@ async def test_three_ties_refund_and_change_no_rating():
     data = await state()
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert await member_conf(ALICE).losses() == 0
     assert await member_conf(BOB).wins() == 0
     assert data["matches"] == {}
@@ -769,8 +775,8 @@ async def test_decided_round_resets_tie_counter():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert (await state())["matches"] == {}
     assert "以 2:0 战胜" in message.embed.description
 
@@ -787,14 +793,14 @@ async def test_timeout_win_settles_and_refund_changes_nothing():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
-    assert await member_conf(ALICE).rating() == 984
-    assert await member_conf(BOB).rating() == 1016
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 16
     assert await member_conf(ALICE).losses() == 1
     assert await member_conf(BOB).wins() == 1
     assert (await state())["matches"] == {}
     final = message.embed.description
     assert "的对手超时" in final
-    assert f"<@{BOB}> +16 分，<@{ALICE}> -16 分" in final
+    assert f"<@{BOB}> +16 分，<@{ALICE}> 0 分" in final
     assert "赢得 18 credits，2 进入奖池" in final
 
     await challenge(ALICE)
@@ -804,8 +810,8 @@ async def test_timeout_win_settles_and_refund_changes_nothing():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
-    assert await member_conf(ALICE).rating() == 984
-    assert await member_conf(BOB).rating() == 1016
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 16
     assert (await state())["matches"] == {}
     assert message.embed.description == "双方超时，押注已退还。"
 
@@ -823,8 +829,8 @@ async def test_timeout_in_later_round_ends_match():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
-    assert await member_conf(ALICE).rating() == 984
-    assert await member_conf(BOB).rating() == 1016
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 16
     assert "的对手超时" in message.embed.description
 
     await reset()
@@ -839,8 +845,8 @@ async def test_timeout_in_later_round_ends_match():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert "的对手超时" in message.embed.description
 
 
@@ -897,13 +903,13 @@ async def test_leaderboard_order_and_own_line():
     inter = FakeInteraction(members[ALICE])
     await press(panel_view(), "排行榜", inter)
     content = texts(inter)[-1]
-    assert f"1. <@{CAROL}> — 1017 分 白银（1 胜 0 负）" in content
-    assert f"2. <@{BOB}> — 999 分 白银（1 胜 1 负）" in content
-    assert f"3. <@{ALICE}> — 984 分 白银（0 胜 1 负）" in content
+    assert f"1. <@{CAROL}> — 17 分 青铜（1 胜 0 负）" in content
+    assert f"2. <@{BOB}> — 0 分 青铜（1 胜 1 负）" in content
+    assert f"3. <@{ALICE}> — 0 分 青铜（0 胜 1 负）" in content
     assert content.index(f"<@{CAROL}>") < content.index(f"<@{BOB}>") < content.index(
         f"<@{ALICE}>"
     )
-    assert f"你的排名：3. <@{ALICE}> — 984 分 白银（0 胜 1 负）" in content
+    assert f"你的排名：3. <@{ALICE}> — 0 分 青铜（0 胜 1 负）" in content
     assert inter.outbox[-1]["ephemeral"] is True
 
     inter = FakeInteraction(members[DAVE])
@@ -929,7 +935,8 @@ async def test_panel_shows_vacant_then_leader():
     assert labels == ["挑战", "应战", "领取", "排行榜"]
 
     challenge_inter = await challenge(ALICE)
-    assert panel_message.embed.description == "等待应战 1 个挑战"
+    assert panel_message.embed.description is None
+    assert pending_field().value == f"<@{ALICE}> 押注 10"
     assert field_value("榜首") == "虚位以待"
 
     task, accept_inter = await accept_start(BOB)
@@ -937,10 +944,11 @@ async def test_panel_shows_vacant_then_leader():
         challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
     )
     await asyncio.wait_for(task, 5)
-    assert field_value("榜首") == f"<@{BOB}> 1016 分 白银"
+    assert field_value("榜首") == f"<@{BOB}> 16 分 青铜"
     assert field_value("奖池") == "2 credits"
     assert panel_message.embed.title == "猜拳天梯"
     assert panel_message.embed.description is None
+    assert pending_field() is None
 
 
 async def test_both_timeout_refunds():
@@ -956,8 +964,8 @@ async def test_both_timeout_refunds():
     data = await state()
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert data["matches"] == {}
     assert data["pool"] == 0
     assert message.embed.description == "双方超时，押注已退还。"
@@ -1007,13 +1015,14 @@ async def test_expired_challenge_clears_and_refreshes():
     await reset()
     rpsarena.ACCEPT_TIMEOUT = 0.03
     await challenge(ALICE)
-    assert panel_message.embed.description == "等待应战 1 个挑战"
+    assert pending_field().value == f"<@{ALICE}> 押注 10"
     await asyncio.sleep(0.15)
     data = await state()
     assert data["pending"] == {}
     assert data["matches"] == {}
     assert await balance(ALICE) == 1000
     assert panel_message.embed.description is None
+    assert pending_field() is None
 
 
 async def test_stale_expiry_keeps_newer_challenge():
@@ -1049,8 +1058,8 @@ async def test_close_during_match_does_not_double_pay():
     await asyncio.wait_for(task, 5)
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert (await state())["matches"] == {}
     assert message.edits == edits
     assert len(challenge_inter.outbox) == out_before
@@ -1099,8 +1108,8 @@ async def test_uncached_players_can_play():
     data = await state()
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert data["matches"] == {}
 
 
@@ -1149,8 +1158,8 @@ async def test_crashed_match_refunds():
     data = await state()
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert data["matches"] == {}
 
 
@@ -1313,8 +1322,8 @@ async def test_payout_failure_pays_on_next_load():
     assert one(data)["winner"] == ALICE
     assert one(data)["prize"] == 18
     assert data["pool"] == 2
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert await member_conf(ALICE).wins() == 1
     assert await member_conf(BOB).losses() == 1
     assert "奖励发放失败" in message.embed.description
@@ -1661,7 +1670,7 @@ async def test_currency_name_appears_in_texts():
     await reset()
     await bank.set_currency_name("桃贝", guild)
     challenge_inter = await challenge(ALICE, 10)
-    assert panel_message.embed.description == "等待应战 1 个挑战"
+    assert pending_field().value == f"<@{ALICE}> 押注 10"
     task, accept_inter = await accept_start(BOB)
     await wait_throw_view(accept_inter, BOB)
     message = await live_match_message()
@@ -1692,10 +1701,10 @@ def set_ranking(rating, wins):
 
 async def test_season_pays_prizes_in_rank_order_and_carries_pool():
     await reset(balances={ALICE: 1000, BOB: 1000, CAROL: 1000, DAVE: 1000})
-    await set_ranking(1200, 3)(ALICE)
-    await set_ranking(1100, 2)(BOB)
-    await set_ranking(1050, 1)(CAROL)
-    await set_ranking(1000, 1)(DAVE)
+    await set_ranking(240, 3)(ALICE)
+    await set_ranking(200, 2)(BOB)
+    await set_ranking(170, 1)(CAROL)
+    await set_ranking(160, 1)(DAVE)
     await cog.config.guild(guild).pool.set(1000)
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     patch_guild_lookup()
@@ -1725,8 +1734,8 @@ async def test_season_pays_prizes_in_rank_order_and_carries_pool():
 
 async def test_season_with_fewer_players_pays_existing_ranks():
     await reset(balances={ALICE: 1000, BOB: 1000})
-    await set_ranking(1200, 2)(ALICE)
-    await set_ranking(1100, 1)(BOB)
+    await set_ranking(240, 2)(ALICE)
+    await set_ranking(200, 1)(BOB)
     await cog.config.guild(guild).pool.set(1000)
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     patch_guild_lookup()
@@ -1749,8 +1758,8 @@ async def test_season_with_fewer_players_pays_existing_ranks():
 
 async def test_season_crash_mid_payout_retries_only_unpaid():
     await reset(balances={ALICE: 1000, BOB: 1000})
-    await set_ranking(1200, 2)(ALICE)
-    await set_ranking(1100, 1)(BOB)
+    await set_ranking(240, 2)(ALICE)
+    await set_ranking(200, 1)(BOB)
     await cog.config.guild(guild).pool.set(1000)
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     real_deposit = bank.deposit_credits
@@ -1874,8 +1883,8 @@ async def test_old_season_ratings_do_not_count():
 
 async def test_season_code_is_dmed_to_the_right_player():
     await reset(balances={ALICE: 1000, BOB: 1000})
-    await set_ranking(1200, 1)(ALICE)
-    await set_ranking(1100, 1)(BOB)
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(200, 1)(BOB)
     cfg = cog.config.guild(guild)
     await cfg.pool.set(100)
     await cfg.codes.set({"1": "CODE-ONE"})
@@ -1899,7 +1908,7 @@ async def test_season_code_is_dmed_to_the_right_player():
 
 async def test_season_failed_dm_posts_notice_without_code():
     await reset(balances={ALICE: 1000})
-    await set_ranking(1200, 1)(ALICE)
+    await set_ranking(200, 1)(ALICE)
     cfg = cog.config.guild(guild)
     await cfg.pool.set(100)
     await cfg.codes.set({"1": "CODE-ONE"})
@@ -1923,8 +1932,8 @@ async def test_season_failed_dm_posts_notice_without_code():
 
 async def test_match_in_progress_delays_settlement():
     await reset()
-    await set_ranking(1200, 1)(ALICE)
-    await set_ranking(1100, 1)(BOB)
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(200, 1)(BOB)
     await cog.config.guild(guild).pool.set(100)
     challenge_inter = await challenge(ALICE)
     task, accept_inter = await accept_start(BOB)
@@ -2193,8 +2202,8 @@ async def test_close_cancelled_match_settles_nothing():
     assert data["pool"] == 0
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 990
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert message.edits == edits
     assert len(challenge_inter.outbox) == out_before
 
@@ -2253,7 +2262,7 @@ async def test_daily_claim_once_per_beijing_day():
     finally:
         time_module.time = real_time
 
-    await set_ranking(1200, 1)(ALICE)
+    await set_ranking(200, 1)(ALICE)
     await cog.config.guild(guild).pool.set(100)
     await cog.config.guild(guild).season_end.set(late)
     patch_guild_lookup()
@@ -2667,7 +2676,7 @@ async def test_accept_unload_abort_refunds_the_stakes():
     cog._unloaded = False
 
 
-async def test_old_season_rating_starts_from_1000():
+async def test_old_season_rating_starts_from_zero():
     await reset(season=1)
     await member_conf(ALICE).rating.set(1400)
     await member_conf(ALICE).wins.set(5)
@@ -2677,8 +2686,8 @@ async def test_old_season_rating_starts_from_1000():
         challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
     )
     await asyncio.wait_for(task, 5)
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert await member_conf(ALICE).season() == 1
     assert await member_conf(BOB).season() == 1
 
@@ -2693,7 +2702,7 @@ async def test_modal_rejects_superscript_digit():
 
 async def test_delivered_code_is_single_use():
     await reset(balances={ALICE: 1000})
-    await set_ranking(1200, 1)(ALICE)
+    await set_ranking(200, 1)(ALICE)
     cfg = cog.config.guild(guild)
     await cfg.pool.set(100)
     await cfg.codes.set({"1": "CODE-ONE"})
@@ -2709,7 +2718,7 @@ async def test_delivered_code_is_single_use():
     assert await cfg.codes() == {}
 
     members[ALICE].dms.clear()
-    await member_conf(ALICE).rating.set(1200)
+    await member_conf(ALICE).rating.set(200)
     await member_conf(ALICE).wins.set(1)
     await member_conf(ALICE).season.set(1)
     await cfg.pool.set(100)
@@ -2740,7 +2749,7 @@ async def test_public_result_hides_throws():
     assert final.startswith(
         f"<@{ALICE}> 以 2:0 战胜 <@{BOB}>，赢得 18 credits，2 进入奖池"
     )
-    await set_ranking(1200, 1)(ALICE)
+    await set_ranking(200, 1)(ALICE)
     await cog.config.guild(guild).pool.set(100)
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     patch_guild_lookup()
@@ -2819,10 +2828,10 @@ async def test_two_matches_run_and_settle_independently():
     assert await balance(BOB) == 990
     assert await balance(CAROL) == 1008
     assert await balance(DAVE) == 990
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
-    assert await member_conf(CAROL).rating() == 1016
-    assert await member_conf(DAVE).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
+    assert await member_conf(CAROL).rating() == 16
+    assert await member_conf(DAVE).rating() == 0
     assert await match_records() == {}
     assert (await state())["pool"] == 4
     assert panel_message.embed.description is None
@@ -2999,7 +3008,7 @@ async def test_public_match_message_updates_per_round():
     assert final.startswith(
         f"<@{ALICE}> 以 2:1 战胜 <@{BOB}>，赢得 18 credits，2 进入奖池"
     )
-    assert f"<@{ALICE}> +16 分，<@{BOB}> -16 分" in final
+    assert f"<@{ALICE}> +16 分，<@{BOB}> 0 分" in final
     assert message.edits == 4
     assert len(channel.sent) == 1
 
@@ -3125,27 +3134,32 @@ async def test_panel_description_counts():
     await reset()
     await cog._refresh(guild)
     assert panel_message.embed.description is None
+    assert pending_field() is None
 
     alice_challenge = await challenge(ALICE)
-    assert panel_message.embed.description == "等待应战 1 个挑战"
+    assert pending_field().value == f"<@{ALICE}> 押注 10"
     await challenge(DAVE)
-    assert panel_message.embed.description == "等待应战 2 个挑战"
+    assert pending_field().value == f"<@{DAVE}> 押注 10\n<@{ALICE}> 押注 10"
     await asyncio.sleep(0)  # let both expiry tasks capture the current timeout
 
     rpsarena.ACCEPT_TIMEOUT = 0.03
     await challenge(BOB)
-    assert panel_message.embed.description == "等待应战 3 个挑战"
+    assert pending_field().value == (
+        f"<@{BOB}> 押注 10\n<@{DAVE}> 押注 10\n<@{ALICE}> 押注 10"
+    )
     await asyncio.sleep(0.15)
-    assert panel_message.embed.description == "等待应战 2 个挑战"
+    assert pending_field().value == f"<@{DAVE}> 押注 10\n<@{ALICE}> 押注 10"
 
     task, accept = await accept_start(CAROL)
     await wait_throw_view(accept, CAROL)
-    assert panel_message.embed.description == "进行中 1 局，等待应战 1 个挑战"
+    assert panel_message.embed.description == "进行中 1 局"
+    assert pending_field().value == f"<@{DAVE}> 押注 10"
     await play_rounds(
         alice_challenge, accept, ALICE, CAROL, [("石头", "剪刀"), ("石头", "剪刀")]
     )
     await asyncio.wait_for(task, 5)
-    assert panel_message.embed.description == "等待应战 1 个挑战"
+    assert panel_message.embed.description is None
+    assert pending_field().value == f"<@{DAVE}> 押注 10"
 
 
 async def test_settlement_is_idempotent_per_match_token():
@@ -3200,7 +3214,7 @@ async def test_failed_payout_recovery_rewrites_public_message():
 
     expected = (
         f"<@{ALICE}> 以 2:0 战胜 <@{BOB}>，赢得 18 credits，2 进入奖池。"
-        f" <@{ALICE}> +16 分，<@{BOB}> -16 分"
+        f" <@{ALICE}> +16 分，<@{BOB}> 0 分"
     )
     bank.deposit_credits = deposit
     try:
@@ -3227,7 +3241,7 @@ async def test_verdict_crash_recovery_rewrites_public_message():
     # F1: a record carrying a verdict is paid and its message shows the final result.
     expected = (
         f"<@{ALICE}> 以 2:0 战胜 <@{BOB}>，赢得 18 credits，2 进入奖池。"
-        f" <@{ALICE}> +16 分，<@{BOB}> -16 分"
+        f" <@{ALICE}> +16 分，<@{BOB}> 0 分"
     )
     recorded = {
         "p1": ALICE,
@@ -3257,12 +3271,12 @@ async def test_load_clears_pending_and_refreshes_panel():
     # F2: a restart with waiting challenges must show the cleared count on the panel.
     await reset(
         pending={
-            "a": {"challenger_id": ALICE, "stake": 10, "at": time.time()},
-            "b": {"challenger_id": BOB, "stake": 10, "at": time.time()},
+            "a": {"challenger_id": ALICE, "stake": 10, "at": 1000},
+            "b": {"challenger_id": BOB, "stake": 10, "at": 1001},
         }
     )
     await cog._refresh(guild)
-    assert panel_message.embed.description == "等待应战 2 个挑战"
+    assert pending_field().value == f"<@{BOB}> 押注 10\n<@{ALICE}> 押注 10"
     patch_guild_lookup()
     try:
         await cog.cog_load()
@@ -3270,6 +3284,7 @@ async def test_load_clears_pending_and_refreshes_panel():
         unpatch_guild_lookup()
     assert (await state())["pending"] == {}
     assert panel_message.embed.description is None
+    assert pending_field() is None
 
 
 async def test_refused_close_refreshes_panel():
@@ -4106,8 +4121,8 @@ async def test_unload_between_deciding_throws_still_pays():
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
     assert data["pool"] == 2
-    assert await member_conf(ALICE).rating() == 1016
-    assert await member_conf(BOB).rating() == 984
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(BOB).rating() == 0
     assert "以 2:0 战胜" in message.embed.description
     cog._unloaded = False
     cog._round_views.clear()
@@ -4147,8 +4162,8 @@ async def test_recovery_before_settlement_refunds_and_pays_nothing():
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
     assert data["pool"] == 0
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert message.embed.description == "对局因重启取消，押注已退回。"
     cog._unloaded = False
     cog._round_views.clear()
@@ -4243,8 +4258,8 @@ async def test_unload_after_timeout_win_still_pays():
     assert await balance(BOB) == 1008
     assert await balance(ALICE) == 990
     assert data["pool"] == 2
-    assert await member_conf(BOB).rating() == 1016
-    assert await member_conf(ALICE).rating() == 984
+    assert await member_conf(BOB).rating() == 16
+    assert await member_conf(ALICE).rating() == 0
     assert "的对手超时" in message.embed.description
     cog._unloaded = False
     cog._round_views.clear()
@@ -4285,8 +4300,8 @@ async def test_recovery_before_timeout_settlement_refunds_and_pays_nothing():
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
     assert data["pool"] == 0
-    assert await member_conf(ALICE).rating() == 1000
-    assert await member_conf(BOB).rating() == 1000
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 0
     assert message.embed.description == "对局因重启取消，押注已退回。"
     cog._unloaded = False
     cog._round_views.clear()
@@ -4927,6 +4942,98 @@ async def test_confirmed_stakes_refund_whatever_the_balance():
         cog._round_views.clear()
 
 
+async def test_floored_loser_stays_at_zero():
+    # A first loss at 0 leaves the loser there; the winner gains 16 and the text says 0.
+    await reset()
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    message = await live_match_message()
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
+    )
+    await asyncio.wait_for(task, 5)
+    assert await member_conf(ALICE).rating() == 0
+    assert await member_conf(BOB).rating() == 16
+    assert await member_conf(ALICE).losses() == 1
+    assert await member_conf(BOB).wins() == 1
+    assert f"<@{BOB}> +16 分，<@{ALICE}> 0 分" in message.embed.description
+
+
+async def test_new_member_starts_at_zero():
+    import rpsarena
+
+    assert rpsarena.START_RATING == 0
+    assert await cog.config.member_from_ids(GUILD_ID, 999999).rating() == 0
+
+
+async def test_tier_boundaries():
+    import rpsarena
+
+    assert rpsarena._tier(49) == "青铜"
+    assert rpsarena._tier(50) == "白银"
+    assert rpsarena._tier(99) == "白银"
+    assert rpsarena._tier(100) == "黄金"
+    assert rpsarena._tier(149) == "黄金"
+    assert rpsarena._tier(150) == "铂金"
+    assert rpsarena._tier(199) == "铂金"
+    assert rpsarena._tier(200) == "钻石"
+    assert rpsarena._tier(249) == "钻石"
+    assert rpsarena._tier(250) == "大师"
+
+
+async def test_standings_tiebreak_by_losses():
+    import rpsarena
+
+    data = {
+        str(ALICE): {"rating": 0, "wins": 2, "losses": 1, "season": 0},
+        str(BOB): {"rating": 0, "wins": 2, "losses": 3, "season": 0},
+        str(CAROL): {"rating": 0, "wins": 2, "losses": 1, "season": 0},
+    }
+    rows = rpsarena._standings(data, 0)
+    assert [row[0] for row in rows] == [ALICE, CAROL, BOB]
+
+
+async def test_panel_lists_open_challenges():
+    await reset()
+    await cog.config.guild(guild).pending.set(
+        {
+            "c%02d" % index: {
+                "challenger_id": 9000 + index,
+                "stake": 5 + index,
+                "at": 1000 + index,
+            }
+            for index in range(12)
+        }
+    )
+    await cog._refresh(guild)
+    field = pending_field()
+    assert field is not None
+    lines = field.value.splitlines()
+    assert len(lines) == 11
+    assert lines[:10] == [
+        f"<@{9000 + index}> 押注 {5 + index}" for index in range(11, 1, -1)
+    ]
+    assert lines[-1] == "等 2 人"
+    for word in ("石头", "剪刀", "布"):
+        assert word not in field.value
+        assert word not in (panel_message.embed.description or "")
+
+
+async def test_panel_field_disappears_when_last_taken():
+    await reset()
+    challenge_inter = await challenge(ALICE)
+    assert pending_field() is not None
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    assert pending_field() is None
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    assert pending_field() is None
+
+
 TESTS = (
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
@@ -5009,7 +5116,7 @@ TESTS = (
     test_payout_blocked_by_cap_returns_to_pool,
     test_already_paid_payout_still_dms_its_code,
     test_accept_unload_abort_refunds_the_stakes,
-    test_old_season_rating_starts_from_1000,
+    test_old_season_rating_starts_from_zero,
     test_modal_rejects_superscript_digit,
     test_delivered_code_is_single_use,
     test_public_result_hides_throws,
@@ -5071,6 +5178,12 @@ TESTS = (
     test_reload_in_first_outcome_window,
     test_reload_in_second_outcome_window,
     test_confirmed_stakes_refund_whatever_the_balance,
+    test_floored_loser_stays_at_zero,
+    test_new_member_starts_at_zero,
+    test_tier_boundaries,
+    test_standings_tiebreak_by_losses,
+    test_panel_lists_open_challenges,
+    test_panel_field_disappears_when_last_taken,
 )
 
 

@@ -21,6 +21,8 @@ MAX_TIES = 3
 STAKE_MIN = 5
 STAKE_MAX = 20
 DAILY_CREDITS = 200
+START_RATING = 0
+K_FACTOR = 32
 PRIZES = [25, 18, 14, 11, 9, 8, 6, 4, 3, 2]
 CODE_MESSAGE = (
     "恭喜你成为今日黑暗决斗的王者！这是网关邀请码：{code}\n"
@@ -39,7 +41,7 @@ def _decide(a: str, b: str) -> str:
 
 
 def _tier(rating: int) -> str:
-    thresholds = ((1700, "大师"), (1500, "钻石"), (1300, "铂金"), (1100, "黄金"), (900, "白银"))
+    thresholds = ((250, "大师"), (200, "钻石"), (150, "铂金"), (100, "黄金"), (50, "白银"))
     for threshold, name in thresholds:
         if rating >= threshold:
             return name
@@ -68,7 +70,7 @@ def _standings(members: dict, season: int):
         if int(data.get("season") or 0) == season
         and int(data.get("wins") or 0) + int(data.get("losses") or 0) > 0
     ]
-    rows.sort(key=lambda row: (-row[1], -row[2], row[0]))
+    rows.sort(key=lambda row: (-row[1], -row[2], row[3], row[0]))
     return rows
 
 
@@ -217,7 +219,7 @@ class RPSArena(commands.Cog):
             payouts=[],
             codes={},
         )
-        self.config.register_member(rating=1000, wins=0, losses=0, season=0, claim_day=0)
+        self.config.register_member(rating=START_RATING, wins=0, losses=0, season=0, claim_day=0)
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
         # Red re-executes the module on reload, so the locks live on the bot object.
@@ -392,13 +394,18 @@ class RPSArena(commands.Cog):
             ),
             inline=False,
         )
-        parts = []
         if data.get("matches"):
-            parts.append(f"进行中 {len(data['matches'])} 局")
-        if data.get("pending"):
-            parts.append(f"等待应战 {len(data['pending'])} 个挑战")
-        if parts:
-            embed.description = "，".join(parts)
+            embed.description = f"进行中 {len(data['matches'])} 局"
+        pending = list((data.get("pending") or {}).items())
+        if pending:
+            pending.sort(key=lambda item: float(item[1].get("at") or 0), reverse=True)
+            lines = [
+                f"<@{int(record.get('challenger_id') or 0)}> 押注 {int(record.get('stake') or 0)}"
+                for _, record in pending[:10]
+            ]
+            if len(pending) > 10:
+                lines.append(f"等 {len(pending) - 10} 人")
+            embed.add_field(name="等待应战", value="\n".join(lines), inline=False)
         return embed
 
     def _match_embed(self, record: dict, currency: str, text: str) -> discord.Embed:
@@ -779,12 +786,12 @@ class RPSArena(commands.Cog):
             # A rating left over from an earlier season was already reset in the summary.
             winner_rating = int(winner_data.get("rating") or 0)
             if int(winner_data.get("season") or 0) != season:
-                winner_rating = 1000
+                winner_rating = START_RATING
             loser_rating = int(loser_data.get("rating") or 0)
             if int(loser_data.get("season") or 0) != season:
-                loser_rating = 1000
+                loser_rating = START_RATING
             expected = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
-            delta = max(1, round(32 * (1 - expected)))
+            delta = max(1, round(K_FACTOR * (1 - expected)))
             loser_new = max(0, loser_rating - delta)
             currency = await bank.get_currency_name(guild)
             final = result + (

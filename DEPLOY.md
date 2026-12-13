@@ -231,7 +231,9 @@ Red 默认不监听任何端口，服务器不需要开放入站端口，能访�
 
 更新 Red（3.5.25 及以上）：先停止机器人，激活虚拟环境，执行 `redbot-update`，再启动。
 
-更新插件：在 Discord 里由机器人主人执行 `[p]cog update rpsarena`。
+更新插件：先确认没有对局正在进行，再由机器人主人在 Discord 里执行 `[p]cog update rpsarena`，然后执行 `[p]reload rpsarena`。
+
+从起步积分为 1000 的旧版本更新时，积分的起步值已经改成 0。重载后由管理员执行一次 `[p]rpsarena settle` 结束当前赛季，之后的对局按新积分计算；不做这一步的话，旧积分会按新的段位线全部显示成大师。
 
 备份：建议先停止机器人，激活虚拟环境，执行 `redbot-setup backup apercus`。备份包含 Red 和各插件保存在数据目录里的全部数据，不包含通过 Downloader 安装的插件，也不包含手动放进 `cogs` 目录的插件。
 
