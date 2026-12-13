@@ -1,0 +1,9 @@
+# local tooling, reference checkouts and archived versions stay out of the repo
+.venv/
+.tools/
+.ref/
+archive/
+
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,1735 @@
+# Secret-choice interaction flow adapted from YamiCogs/rps
+# (https://github.com/yamikaitou/YamiCogs), MIT License, Copyright (c) YamiKaitou.
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+import time
+import types
+from typing import Dict, List, Optional, Tuple
+
+import discord
+from redbot.core import Config, bank, checks, commands
+from redbot.core.bot import Red
+
+log = logging.getLogger("red.rpsarena")
+
+ACCEPT_TIMEOUT = 60
+THROW_TIMEOUT = 20.0
+MAX_TIES = 3
+STAKE_MIN = 5
+STAKE_MAX = 20
+DAILY_CREDITS = 200
+PRIZES = [25, 18, 14, 11, 9, 8, 6, 4, 3, 2]
+DAY = 86400
+BEIJING_OFFSET = 8 * 3600
+
+BEATS = {"石头": "剪刀", "剪刀": "布", "布": "石头"}
+
+
+def _decide(a: str, b: str) -> str:
+    if a == b:
+        return "tie"
+    return "a" if BEATS[a] == b else "b"
+
+
+def _tier(rating: int) -> str:
+    thresholds = ((1700, "大师"), (1500, "钻石"), (1300, "铂金"), (1100, "黄金"), (900, "白银"))
+    for threshold, name in thresholds:
+        if rating >= threshold:
+            return name
+    return "青铜"
+
+
+def _beijing_day(ts: float) -> int:
+    return (int(ts) + BEIJING_OFFSET) // DAY
+
+
+def _next_boundary(now: Optional[float] = None) -> int:
+    """Unix timestamp of the next 00:00 Beijing time (UTC+8, no daylight saving)."""
+    now = time.time() if now is None else now
+    return (_beijing_day(now) + 1) * DAY - BEIJING_OFFSET
+
+
+def _standings(members: dict, season: int):
+    rows = [
+        (
+            int(member_id),
+            int(data.get("rating") or 0),
+            int(data.get("wins") or 0),
+            int(data.get("losses") or 0),
+        )
+        for member_id, data in members.items()
+        if int(data.get("season") or 0) == season
+        and int(data.get("wins") or 0) + int(data.get("losses") or 0) > 0
+    ]
+    rows.sort(key=lambda row: (-row[1], -row[2], row[0]))
+    return rows
+
+
+def _rank_line(position: int, member_id: int, rating: int, wins: int, losses: int) -> str:
+    return f"{position}. <@{member_id}> — {rating} 分 {_tier(rating)}（{wins} 胜 {losses} 负）"
+
+
+def _bank_member(guild: discord.Guild, user_id: int):
+    # ponytail: bank reads only id, guild and display_name, so this stand-in can refund
+    # players who left or are missing from the member cache. A cached Member is preferred.
+    return guild.get_member(user_id) or types.SimpleNamespace(
+        id=user_id, guild=guild, display_name=str(user_id)
+    )
+
+
+def _player_busy(matches: dict, player_id: int) -> bool:
+    return any(
+        player_id in (int(record.get("p1") or 0), int(record.get("p2") or 0))
+        for record in matches.values()
+    )
+
+
+class ThrowRound:
+    def __init__(self, players: Tuple[int, int]) -> None:
+        self.choices: Dict[int, str] = {}
+        self.events = {pid: asyncio.Event() for pid in players}
+
+    def pick(self, player_id: int, choice: str) -> bool:
+        if player_id in self.choices:
+            return False
+        self.choices[player_id] = choice
+        self.events[player_id].set()
+        return True
+
+
+class StakeModal(discord.ui.Modal, title="发起挑战"):
+    stake = discord.ui.TextInput(
+        label="押注金额",
+        placeholder=f"{STAKE_MIN} - {STAKE_MAX}",
+        max_length=len(str(STAKE_MAX)),
+    )
+
+    def __init__(self, cog: "RPSArena", guild: discord.Guild, panel_id: int) -> None:
+        super().__init__()
+        self.cog = cog
+        self.guild = guild
+        self.panel_id = panel_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        # A modal-submit interaction has no message, so the panel id is captured on press.
+        await self.cog._on_stake(interaction, self.stake.value, self.panel_id)
+
+
+class ThrowView(discord.ui.View):
+    def __init__(
+        self, cog: "RPSArena", round_: ThrowRound, player_id: int, token: str
+    ) -> None:
+        super().__init__(timeout=THROW_TIMEOUT)
+        self.cog = cog
+        self.round = round_
+        self.player_id = player_id
+        self.token = token
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        return interaction.user.id == self.player_id
+
+    async def _pick(self, interaction: discord.Interaction, choice: str) -> None:
+        if not self.round.pick(self.player_id, choice):
+            await interaction.response.send_message("你已经出过拳了。", ephemeral=True)
+            return
+        for child in self.children:
+            child.disabled = True
+        self.stop()
+        await interaction.response.edit_message(content=f"你选择了：{choice}", view=self)
+
+    @discord.ui.button(label="石头", style=discord.ButtonStyle.blurple, custom_id="rpsarena_rock")
+    async def rock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick(interaction, "石头")
+
+    @discord.ui.button(label="剪刀", style=discord.ButtonStyle.blurple, custom_id="rpsarena_scissors")
+    async def scissors(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick(interaction, "剪刀")
+
+    @discord.ui.button(label="布", style=discord.ButtonStyle.blurple, custom_id="rpsarena_paper")
+    async def paper(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._pick(interaction, "布")
+
+
+class AcceptSelect(discord.ui.Select):
+    def __init__(self, cog: "RPSArena", options: List[discord.SelectOption]) -> None:
+        super().__init__(placeholder="选择要应战的挑战", options=options)
+        self.cog = cog
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.cog._accept(interaction, self.values[0])
+
+
+class AcceptView(discord.ui.View):
+    def __init__(self, cog: "RPSArena", presser_id: int, options) -> None:
+        super().__init__(timeout=ACCEPT_TIMEOUT)
+        self.presser_id = presser_id
+        self.add_item(AcceptSelect(cog, options))
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        return interaction.user.id == self.presser_id
+
+
+class ArenaView(discord.ui.View):
+    def __init__(self, cog: "RPSArena") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="挑战", style=discord.ButtonStyle.green, custom_id="rpsarena_challenge")
+    async def challenge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._on_challenge(interaction)
+
+    @discord.ui.button(label="应战", style=discord.ButtonStyle.blurple, custom_id="rpsarena_accept")
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._on_accept(interaction)
+
+    @discord.ui.button(label="领取", style=discord.ButtonStyle.green, custom_id="rpsarena_claim")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._on_claim(interaction)
+
+    @discord.ui.button(label="排行榜", style=discord.ButtonStyle.gray, custom_id="rpsarena_leaderboard")
+    async def leaderboard(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._on_leaderboard(interaction)
+
+
+class RPSArena(commands.Cog):
+    """猜拳天梯：石头剪刀布排位赛。"""
+
+    def __init__(self, bot: Red) -> None:
+        self.bot = bot
+        self.config = Config.get_conf(
+            self, identifier=0x525053, force_registration=True
+        )
+        self.config.register_guild(
+            channel_id=0,
+            message_id=0,
+            pending={},
+            matches={},
+            pool=0,
+            season=0,
+            season_end=0,
+            payouts=[],
+            codes={},
+        )
+        self.config.register_member(rating=1000, wins=0, losses=0, season=0, claim_day=0)
+        # A global bank shares one balance per user, so the allowance is per user too.
+        self.config.register_user(claim_day=0)
+        # Red re-executes the module on reload, so the locks live on the bot object.
+        self._locks = bot.__dict__.setdefault("_rpsarena_locks", {})
+        self._views: Dict[int, ArenaView] = {}
+        self._challenges: Dict[Tuple[int, str], discord.Interaction] = {}
+        self._expiry: Dict[Tuple[int, str], asyncio.Task] = {}
+        self._recovery_task: Optional[asyncio.Task] = None
+        self._season_task: Optional[asyncio.Task] = None
+        self._round_views = set()
+        self._accept_views = set()
+        # The live message of each match, so an edit never depends on the stored id.
+        self._match_messages: Dict[str, discord.Message] = {}
+        self._unloaded = False
+
+    async def cog_load(self) -> None:
+        self._unloaded = False
+        if self._season_task is not None and not self._season_task.done():
+            self._season_task.cancel()
+        waiting = []
+        for guild_id, data in (await self.config.all_guilds()).items():
+            message_id = int(data.get("message_id") or 0)
+            if message_id:
+                view = self._views.get(guild_id)
+                if view is None or view.is_finished():
+                    view = self._views[guild_id] = ArenaView(self)
+                self.bot.add_view(view, message_id=message_id)
+                if not int(data.get("season_end") or 0):
+                    # A panel from before seasons existed still needs an end date.
+                    await self.config.guild_from_id(guild_id).season_end.set(_next_boundary())
+            guild = self.bot.get_guild(guild_id)
+            # Re-read under the guild lock: an accept in flight on the old instance may
+            # still be writing its match record after the snapshot above was taken.
+            async with self._locks.setdefault(guild_id, asyncio.Lock()):
+                data = await self.config.guild_from_id(guild_id).all()
+                if data.get("pending"):
+                    await self.config.guild_from_id(guild_id).pending.set({})
+                    self._forget_challenges(guild_id)
+                    stale_pending = True
+                else:
+                    stale_pending = False
+            if guild is None:
+                if data.get("matches"):
+                    waiting.append(guild_id)
+                continue
+            if stale_pending:
+                await self._refresh(guild)
+            if data.get("matches"):
+                await self._recover_guild(guild)
+        if waiting:
+            # Cogs load before the gateway is connected, so guilds may not be cached yet.
+            self._recovery_task = asyncio.create_task(self._recover_when_ready(waiting))
+        self._season_task = asyncio.create_task(self._season_loop())
+
+    async def _recover_when_ready(self, guild_ids) -> None:
+        try:
+            await self.bot.wait_until_ready()
+            for guild_id in guild_ids:
+                guild = self.bot.get_guild(guild_id)
+                if guild is None:
+                    continue
+                await self._recover_guild(guild)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("rpsarena: restart recovery failed")
+
+    async def _season_loop(self) -> None:
+        try:
+            await self.bot.wait_until_ready()
+        except asyncio.CancelledError:
+            raise
+        except RuntimeError:
+            # No gateway connection (offline instances cannot settle seasons).
+            log.debug("rpsarena: season timer has no gateway connection")
+            return
+        while True:
+            try:
+                await self._season_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("rpsarena: season timer failed")
+            await asyncio.sleep(30)
+
+    def cog_unload(self) -> None:
+        self._unloaded = True
+        for view in list(self._round_views):
+            view.stop()
+            for event in view.round.events.values():
+                event.set()  # wake the still-running _play so it can return
+        self._round_views.clear()
+        for view in list(self._accept_views):
+            view.stop()
+        self._accept_views.clear()
+        for task in list(self._expiry.values()):
+            task.cancel()
+        self._expiry.clear()
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+        if self._season_task is not None:
+            self._season_task.cancel()
+        for view in self._views.values():
+            view.stop()  # also unregisters it, so the panel buttons stop working
+
+    def _lock(self, guild: discord.Guild) -> asyncio.Lock:
+        return self._locks.setdefault(guild.id, asyncio.Lock())
+
+    def _stop_views(self, views) -> None:
+        for view in views:
+            view.stop()
+            self._round_views.discard(view)
+
+    async def _match_live(
+        self, guild: discord.Guild, match: dict, *, loaded_only: bool = True
+    ) -> bool:
+        """A live match may act only while its record is still open. The caller does not
+        hold the guild lock. loaded_only=False ignores the unload flag, so a decided match
+        can still settle after a reload."""
+        token = match.get("token")
+        async with self._lock(guild):
+            if loaded_only and self._unloaded:
+                return False
+            record = (await self.config.guild(guild).matches() or {}).get(token)
+            return (
+                record is not None
+                and not record.get("winner")
+                and not record.get("cancelled")
+            )
+
+    def _view(self, guild: discord.Guild) -> ArenaView:
+        return self._views.setdefault(guild.id, ArenaView(self))
+
+    def _throw_view(self, round_: ThrowRound, player_id: int, token: str) -> ThrowView:
+        view = ThrowView(self, round_, player_id, token)
+        self._round_views.add(view)
+        return view
+
+    def _forget_challenges(self, guild_id: int) -> None:
+        for key in [key for key in self._challenges if key[0] == guild_id]:
+            self._challenges.pop(key, None)
+
+    def _panel_channel(self, guild: discord.Guild, data: dict):
+        return guild.get_channel(int(data.get("channel_id") or 0))
+
+    async def _reply(self, interaction: discord.Interaction, text: str) -> None:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+
+    async def _embed(self, guild: discord.Guild, data: dict) -> discord.Embed:
+        currency = await bank.get_currency_name(guild)
+        embed = discord.Embed(title="猜拳天梯", color=discord.Color.gold())
+        rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
+        top = f"<@{rows[0][0]}> {rows[0][1]} 分 {_tier(rows[0][1])}" if rows else "虚位以待"
+        embed.add_field(name="榜首", value=top, inline=True)
+        embed.add_field(
+            name="奖池", value=f"{int(data.get('pool') or 0)} {currency}", inline=True
+        )
+        embed.add_field(
+            name="每日领取",
+            value=f"{DAILY_CREDITS} {currency}（每天 00:00 北京时间刷新）",
+            inline=True,
+        )
+        embed.add_field(
+            name="规则",
+            value=(
+                "三局两胜，每局 20 秒内出拳；双方押相同赌注，"
+                "胜者拿走 90%，另外 10% 进入奖池；每天 00:00（北京时间）按排名发放；"
+                f"每人每天可领取 {DAILY_CREDITS} {currency}。"
+            ),
+            inline=False,
+        )
+        parts = []
+        if data.get("matches"):
+            parts.append(f"进行中 {len(data['matches'])} 局")
+        if data.get("pending"):
+            parts.append(f"等待应战 {len(data['pending'])} 个挑战")
+        if parts:
+            embed.description = "，".join(parts)
+        return embed
+
+    def _match_embed(self, record: dict, currency: str, text: str) -> discord.Embed:
+        embed = discord.Embed(title="对阵", color=discord.Color.gold(), description=text)
+        embed.add_field(
+            name="挑战方", value=f"<@{int(record.get('p1') or 0)}>", inline=True
+        )
+        embed.add_field(
+            name="应战方", value=f"<@{int(record.get('p2') or 0)}>", inline=True
+        )
+        embed.add_field(
+            name="押注", value=f"{int(record.get('stake') or 0)} {currency}", inline=True
+        )
+        return embed
+
+    async def _on_current_panel(
+        self,
+        interaction: discord.Interaction,
+        data: dict,
+        message_id: Optional[int] = None,
+    ) -> bool:
+        """Refuse presses on a panel that was moved or closed but could not be deleted."""
+        current = int(data["message_id"] or 0)
+        actual = (
+            getattr(interaction.message, "id", 0) if message_id is None else message_id
+        )
+        if current and current == actual:
+            return True
+        await self._reply(
+            interaction,
+            "天梯尚未开启。"
+            if not current
+            else "这个面板已失效，请到最新的天梯面板操作。",
+        )
+        return False
+
+    async def _refresh(self, guild: discord.Guild) -> None:
+        data = await self.config.guild(guild).all()
+        channel = self._panel_channel(guild, data)
+        message_id = int(data["message_id"] or 0)
+        if channel is None or message_id == 0:
+            return
+        try:
+            message = await channel.fetch_message(message_id)
+            await message.edit(embed=await self._embed(guild, data), view=self._view(guild))
+        except discord.NotFound:
+            await self.config.guild(guild).message_id.set(0)
+        except discord.HTTPException:
+            log.warning("rpsarena: could not edit the panel in guild %s", guild.id)
+
+    async def _delete_panel(self, guild: discord.Guild) -> None:
+        data = await self.config.guild(guild).all()
+        channel = self._panel_channel(guild, data)
+        message_id = int(data["message_id"] or 0)
+        if channel is not None and message_id:
+            try:
+                message = await channel.fetch_message(message_id)
+                await message.delete()
+            except discord.HTTPException:
+                log.warning("rpsarena: could not delete the panel in guild %s", guild.id)
+
+    async def _post_match(
+        self, guild: discord.Guild, match: dict
+    ) -> Optional[discord.Message]:
+        try:
+            channel = self._panel_channel(guild, await self.config.guild(guild).all())
+            if channel is None:
+                return None
+            currency = await bank.get_currency_name(guild)
+            return await channel.send(
+                embed=self._match_embed(match, currency, "第 1 局进行中")
+            )
+        except Exception:
+            log.exception(
+                "rpsarena: could not post the match message in guild %s", guild.id
+            )
+            return None
+
+    async def _remember_message(
+        self, guild: discord.Guild, match: dict, message_id: int
+    ) -> None:
+        match["message_id"] = int(message_id)
+        try:
+            async with self._lock(guild):
+                cfg = self.config.guild(guild)
+                matches = dict(await cfg.matches() or {})
+                record = matches.get(match.get("token"))
+                if record is None:
+                    return
+                matches[match["token"]] = {**record, "message_id": int(message_id)}
+                await cfg.matches.set(matches)
+        except Exception:
+            log.exception(
+                "rpsarena: could not record the match message id in guild %s", guild.id
+            )
+
+    async def _edit_match_message(
+        self, guild: discord.Guild, record: dict, text: str
+    ) -> None:
+        try:
+            # The live handle is used first: the stored id is only a recovery aid, and a
+            # failed id write must not silence the final edit.
+            message = self._match_messages.get(record.get("token"))
+            if message is None:
+                message_id = int(record.get("message_id") or 0)
+                if not message_id:
+                    return
+                channel = self._panel_channel(guild, await self.config.guild(guild).all())
+                if channel is None:
+                    return
+                message = await channel.fetch_message(message_id)
+            currency = await bank.get_currency_name(guild)
+            await message.edit(embed=self._match_embed(record, currency, text))
+        except Exception:
+            log.exception(
+                "rpsarena: could not edit the match message in guild %s", guild.id
+            )
+
+    async def _refund_charged(self, guild: discord.Guild, match: dict) -> bool:
+        """Refund each player still flagged as charged, clearing the flags after the refund.
+        The caller holds the guild lock. Returns False while a refund keeps failing."""
+        cfg = self.config.guild(guild)
+        token = match.get("token")
+        record = dict(await cfg.matches() or {}).get(token) or match
+        stake = int(record.get("stake") or 0)
+        charged = [bool(flag) for flag in (record.get("charged") or [])][:2]
+        charged += [False] * (2 - len(charged))
+        refunding = [bool(flag) for flag in (record.get("refunding") or [])][:2]
+        refunding += [False] * (2 - len(refunding))
+        before = record.get("before") or []
+        settled = True
+
+        async def save() -> None:
+            matches = dict(await cfg.matches() or {})
+            if token not in matches:
+                return
+            matches[token] = {**record, "charged": charged, "refunding": refunding}
+            await cfg.matches.set(matches)
+
+        for index, key in enumerate(("p1", "p2")):
+            player_id = int(record.get(key) or 0)
+            if not charged[index] or not player_id:
+                continue
+            member = _bank_member(guild, player_id)
+            if refunding[index]:
+                # A refund was started before the crash, so the balance has to say whether
+                # the deposit happened; charging twice or paying twice are both wrong.
+                start = int(before[index]) if len(before) > index else None
+                now = await bank.get_balance(member)
+                if start is not None and now == start - stake:
+                    pass  # the stake is still out: finish the refund
+                elif start is not None and now == start:
+                    # The refund already happened; only the flags are left.
+                    charged[index] = False
+                    refunding[index] = False
+                    await save()
+                    continue
+                else:
+                    log.error(
+                        "rpsarena: balance of %s in guild %s moved while the refund "
+                        "was pending; not paying",
+                        player_id,
+                        guild.id,
+                    )
+                    charged[index] = False
+                    refunding[index] = False
+                    await save()
+                    continue
+            else:
+                refunding[index] = True
+                await save()
+            try:
+                await bank.deposit_credits(member, stake)
+            except Exception:
+                log.exception(
+                    "rpsarena: could not refund %s in guild %s", player_id, guild.id
+                )
+                settled = False
+                continue
+            charged[index] = False
+            refunding[index] = False
+            await save()
+        return settled
+
+    async def _reconcile(self, guild: discord.Guild, match: dict) -> bool:
+        """Finish a match left behind by a crash. The caller holds the guild lock.
+        The per-player charged flags are the only proof that a stake was taken.
+        Returns False while a refund or prize keeps failing."""
+        cfg = self.config.guild(guild)
+        token = match.get("token")
+        record = dict(await cfg.matches() or {}).get(token)
+        if record is None:
+            return True
+        stake = int(record.get("stake") or 0)
+        winner = int(record.get("winner") or 0)
+        prize = int(record.get("prize") or (2 * stake * 90 // 100))
+        if not winner or record.get("cancelled"):
+            return await self._refund_charged(guild, record)
+        charged = [bool(flag) for flag in (record.get("charged") or [])][:2]
+        charged += [False] * (2 - len(charged))
+        winner_index = 0 if int(record.get("p1") or 0) == winner else 1
+        if not charged[winner_index] or record.get("paid"):
+            return True  # never charged, or the prize is already recorded as paid
+        before = record.get("before") or []
+        start = int(before[winner_index]) if len(before) > winner_index else None
+        member = _bank_member(guild, winner)
+
+        async def save(**changes) -> None:
+            matches = dict(await cfg.matches() or {})
+            if token not in matches:
+                return
+            matches[token] = {**matches[token], **changes}
+            await cfg.matches.set(matches)
+
+        if record.get("paying"):
+            # A prize was started before the crash: the balance decides whether it landed.
+            now = await bank.get_balance(member)
+            if start is not None and now == start - stake + prize:
+                await save(paid=True)
+                return True  # the prize is already in the balance
+            if start is None or now != start - stake:
+                log.error(
+                    "rpsarena: balance of %s in guild %s moved while the prize "
+                    "was pending; not paying",
+                    winner,
+                    guild.id,
+                )
+                # Resolved without a payment: the public text must keep a failure note.
+                await save(paid=True, unpaid=True)
+                return True
+        await save(paying=True)
+        try:
+            await bank.deposit_credits(member, prize)
+        except Exception:
+            log.exception("rpsarena: could not pay %s in guild %s", winner, guild.id)
+            return False
+        await save(paid=True)
+        return True
+
+    def _decided_text(self, record: dict) -> str:
+        """The final public text for a decided record, with a failure note when the prize
+        never moved."""
+        text = str(record.get("text") or f"<@{int(record.get('winner') or 0)}> 赢得对局")
+        if not record.get("paid") or record.get("unpaid"):
+            return text + " 奖励发放失败，请联系管理员。"
+        return text
+
+    async def _recover_guild(self, guild: discord.Guild) -> None:
+        cfg = self.config.guild(guild)
+        refunded = []
+        decided = []
+        async with self._lock(guild):
+            data = await cfg.all()
+            for token, record in list((data.get("matches") or {}).items()):
+                if await self._reconcile(guild, record):
+                    matches = dict(await cfg.matches() or {})
+                    current = matches.pop(token, record)
+                    await cfg.matches.set(matches)
+                    if current.get("winner") and not current.get("cancelled"):
+                        decided.append(current)
+                    else:
+                        refunded.append(current)
+                else:
+                    log.warning(
+                        "rpsarena: match %s in guild %s is still unsettled",
+                        token,
+                        guild.id,
+                    )
+        for record in refunded:
+            await self._edit_match_message(guild, record, "对局因重启取消，押注已退回。")
+        for record in decided:
+            await self._edit_match_message(guild, record, self._decided_text(record))
+        await self._refresh(guild)
+        for record in refunded + decided:
+            self._match_messages.pop(record.get("token"), None)
+
+    async def _cancel_match(
+        self, guild: discord.Guild, match: dict, result: str
+    ) -> None:
+        """Refund the stakes only if this exact match is still recorded, and never
+        let a refunded match settle later."""
+        cfg = self.config.guild(guild)
+        token = match.get("token")
+        failed = False
+        recorded = None
+        async with self._lock(guild):
+            data = await cfg.all()
+            current = (data.get("matches") or {}).get(token)
+            if current is None or current.get("winner"):
+                self._match_messages.pop(token, None)
+                return  # a decided match is paid by _settle_match, never refunded
+            recorded = {**current, "cancelled": True}
+            matches = dict(data["matches"])
+            matches[token] = recorded
+            await cfg.matches.set(matches)
+            if await self._refund_charged(guild, recorded):
+                matches = dict(await cfg.matches() or {})
+                matches.pop(token, None)
+                await cfg.matches.set(matches)
+            else:
+                failed = True
+        await self._refresh(guild)
+        await self._edit_match_message(
+            guild, recorded, "退还押注时找不到玩家，请联系管理员。" if failed else result
+        )
+        self._match_messages.pop(token, None)
+
+    async def _settle_match(
+        self, guild: discord.Guild, match: dict, winner_id: int, stake: int, result: str
+    ) -> None:
+        cfg = self.config.guild(guild)
+        p1 = int(match["p1"])
+        p2 = int(match["p2"])
+        pot = 2 * stake
+        prize = pot * 90 // 100
+        fee = pot - prize
+        token = match.get("token")
+        verdict = None
+        final = result
+        failed = False
+        async with self._lock(guild):
+            data = await cfg.all()
+            live = (data.get("matches") or {}).get(token)
+            if live is None or live.get("cancelled") or live.get("winner"):
+                self._match_messages.pop(token, None)
+                return  # settled, paid or refunded by another path; never pay twice
+            loser_id = p2 if winner_id == p1 else p1
+            season = int(data.get("season") or 0)
+            winner_cfg = self.config.member_from_ids(guild.id, winner_id)
+            loser_cfg = self.config.member_from_ids(guild.id, loser_id)
+            winner_data = await winner_cfg.all()
+            loser_data = await loser_cfg.all()
+            # A rating left over from an earlier season was already reset in the summary.
+            winner_rating = int(winner_data.get("rating") or 0)
+            if int(winner_data.get("season") or 0) != season:
+                winner_rating = 1000
+            loser_rating = int(loser_data.get("rating") or 0)
+            if int(loser_data.get("season") or 0) != season:
+                loser_rating = 1000
+            expected = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
+            delta = max(1, round(32 * (1 - expected)))
+            loser_new = max(0, loser_rating - delta)
+            currency = await bank.get_currency_name(guild)
+            final = result + (
+                f"，赢得 {prize} {currency}，{fee} 进入奖池。"
+                f" <@{winner_id}> +{delta} 分，<@{loser_id}> {loser_new - loser_rating} 分"
+            )
+            verdict = {
+                **live,
+                "winner": winner_id,
+                "prize": prize,
+                "fee": fee,
+                # Recorded before the deposit, so a crash can never pay the prize twice.
+                "paying": True,
+                # The final public text, so recovery can rewrite a message left behind.
+                "text": final,
+            }
+            matches = dict(data["matches"])
+            matches[token] = verdict
+            # Verdict, text, prize and pool fee are one write, so the fee can never be added
+            # twice and _reconcile can tell a prize that is still owed from one already paid.
+            await cfg.set(
+                {
+                    **data,
+                    "matches": matches,
+                    "pool": int(data.get("pool") or 0) + fee,
+                }
+            )
+            # Only the ladder keys are written: a whole-group write from these reads would
+            # revert claim_day and anything else written while the match was running.
+            await winner_cfg.rating.set(winner_rating + delta)
+            await winner_cfg.wins.set(int(winner_data.get("wins") or 0) + 1)
+            await winner_cfg.season.set(season)
+            await loser_cfg.rating.set(loser_new)
+            await loser_cfg.losses.set(int(loser_data.get("losses") or 0) + 1)
+            await loser_cfg.season.set(season)
+            try:
+                await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+            except Exception:
+                log.exception("rpsarena: payout failed")
+                failed = True
+            else:
+                verdict = {**verdict, "paid": True}
+                matches = dict(await cfg.matches() or {})
+                if token in matches:
+                    matches[token] = verdict
+                    await cfg.matches.set(matches)
+                matches.pop(token, None)
+                await cfg.matches.set(matches)
+        await self._refresh(guild)
+        await self._edit_match_message(
+            guild,
+            verdict,
+            final + " 奖励发放失败，将在下次启动时补发。" if failed else final,
+        )
+        self._match_messages.pop(token, None)
+
+    async def _expire(self, guild: discord.Guild, token: str) -> None:
+        guild_id = guild.id
+        try:
+            await asyncio.sleep(ACCEPT_TIMEOUT)
+            cfg = self.config.guild(guild)
+            async with self._lock(guild):
+                data = await cfg.all()
+                pending = dict(data.get("pending") or {})
+                if token not in pending:
+                    return
+                pending.pop(token)
+                await cfg.pending.set(pending)
+            await self._refresh(guild)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("rpsarena: expiry task failed in guild %s", guild_id)
+        finally:
+            self._expiry.pop((guild_id, token), None)
+            self._challenges.pop((guild_id, token), None)
+
+    async def _on_challenge(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        cfg = self.config.guild(guild)
+        async with self._lock(guild):
+            data = await cfg.all()
+            if not await self._on_current_panel(interaction, data):
+                return
+            if _player_busy(data.get("matches") or {}, interaction.user.id):
+                await self._reply(interaction, "你已有对局正在进行，无法发起挑战。")
+                return
+            if any(
+                int(record.get("challenger_id") or 0) == interaction.user.id
+                for record in (data.get("pending") or {}).values()
+            ):
+                await self._reply(interaction, "你已有挑战正在等待应战。")
+                return
+        panel_id = getattr(interaction.message, "id", 0)
+        try:
+            await interaction.response.send_modal(StakeModal(self, guild, panel_id))
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not open the stake modal")
+            await self._reply(interaction, "无法打开押注窗口，请重试。")
+
+    async def _on_stake(
+        self, interaction: discord.Interaction, raw: str, panel_id: int
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        text = (raw or "").strip()
+        if not text.isdecimal() or not STAKE_MIN <= int(text) <= STAKE_MAX:
+            await self._reply(
+                interaction,
+                f"押注必须是 {STAKE_MIN} 到 {STAKE_MAX} 之间的整数。",
+            )
+            return
+        stake = int(text)
+        cfg = self.config.guild(guild)
+        async with self._lock(guild):
+            data = await cfg.all()
+            if not await self._on_current_panel(interaction, data, panel_id):
+                return
+            if _player_busy(data.get("matches") or {}, interaction.user.id):
+                await self._reply(interaction, "你已有对局正在进行，无法发起挑战。")
+                return
+            pending = dict(data.get("pending") or {})
+            if any(
+                int(record.get("challenger_id") or 0) == interaction.user.id
+                for record in pending.values()
+            ):
+                await self._reply(interaction, "你已有挑战正在等待应战。")
+                return
+            if not await bank.can_spend(interaction.user, stake):
+                currency = await bank.get_currency_name(guild)
+                await self._reply(interaction, f"你的余额不足，需要 {stake} {currency}。")
+                return
+            if self._unloaded:
+                # A reloaded instance owns the ladder; never add a challenge here.
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return
+            token = secrets.token_hex(8)
+            pending[token] = {
+                "challenger_id": interaction.user.id,
+                "stake": stake,
+                "at": time.time(),
+            }
+            await cfg.pending.set(pending)
+            self._challenges[(guild.id, token)] = interaction
+            self._expiry[(guild.id, token)] = asyncio.create_task(self._expire(guild, token))
+        await self._reply(interaction, "挑战已发起，等待对方应战。")
+        await self._refresh(guild)
+
+    async def _on_accept(self, interaction: discord.Interaction) -> None:
+        """The 应战 button lists the other players' open challenges."""
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        user_id = interaction.user.id
+        async with self._lock(guild):
+            data = await self.config.guild(guild).all()
+            if not await self._on_current_panel(interaction, data):
+                return
+            if _player_busy(data.get("matches") or {}, user_id):
+                await self._reply(interaction, "你已有对局正在进行，无法应战。")
+                return
+            pending = data.get("pending") or {}
+            own = [
+                token
+                for token, record in pending.items()
+                if int(record.get("challenger_id") or 0) == user_id
+            ]
+            others = sorted(
+                (
+                    (token, record)
+                    for token, record in pending.items()
+                    if token not in own
+                ),
+                key=lambda item: float(item[1].get("at") or 0),
+            )
+            if not others:
+                await self._reply(
+                    interaction,
+                    "不能应战自己的挑战。" if own else "当前没有待应战的挑战。",
+                )
+                return
+            now = time.time()
+            options = [
+                discord.SelectOption(
+                    label=(
+                        f"{_bank_member(guild, int(record.get('challenger_id') or 0)).display_name}"
+                        f" 押注 {int(record.get('stake') or 0)}"
+                    ),
+                    value=token,
+                    description=(
+                        f"发出于 {max(0, int(now - float(record.get('at') or 0)))} 秒前"
+                    ),
+                )
+                for token, record in others[:25]
+            ]
+        view = AcceptView(self, user_id, options)
+        for stale in [candidate for candidate in self._accept_views if candidate.is_finished()]:
+            self._accept_views.discard(stale)
+        self._accept_views.add(view)
+        try:
+            await interaction.response.send_message(
+                "请选择要应战的挑战：",
+                view=view,
+                ephemeral=True,
+            )
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not open the accept list")
+            self._accept_views.discard(view)
+            await self._reply(interaction, "无法打开应战列表，请重试。")
+
+    async def _accept(self, interaction: discord.Interaction, token: str) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        user_id = interaction.user.id
+        cfg = self.config.guild(guild)
+        error = ""
+        stored = None
+        match = None
+        async with self._lock(guild):
+            if self._unloaded:
+                # A selection may still arrive on a view from before the reload.
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return
+            data = await cfg.all()
+            matches = dict(data.get("matches") or {})
+            if _player_busy(matches, user_id):
+                await self._reply(interaction, "你已有对局正在进行，无法应战。")
+                return
+            pending = dict(data.get("pending") or {})
+            chosen = pending.get(token)
+            if chosen is None:
+                await self._reply(interaction, "挑战已失效，请对方重新发起。")
+                return
+            season_end = int(data.get("season_end") or 0)
+            if season_end and season_end <= time.time():
+                # The season is over but the settlement tick has not run yet: a match started
+                # now would land under the old season number. The challenge stays pending.
+                await self._reply(interaction, "赛季结算中，请稍后再战。")
+                return
+            challenger_id = int(chosen.get("challenger_id") or 0)
+            stake = int(chosen.get("stake") or 0)
+            if not STAKE_MIN <= stake <= STAKE_MAX:
+                # The record is the trust boundary, so an out-of-range stake is never charged.
+                pending.pop(token)
+                await cfg.pending.set(pending)
+                self._challenges.pop((guild.id, token), None)
+                await self._reply(interaction, "挑战已失效，请对方重新发起。")
+                await self._refresh(guild)
+                return
+            if user_id == challenger_id:
+                await self._reply(interaction, "不能应战自己的挑战。")
+                return
+            stored = self._challenges.get((guild.id, token))
+            if stored is None or int(stored.user.id) != challenger_id:
+                pending.pop(token)
+                await cfg.pending.set(pending)
+                self._challenges.pop((guild.id, token), None)
+                await self._reply(interaction, "挑战已失效，请对方重新发起。")
+                await self._refresh(guild)
+                return
+            challenger = stored.user
+            currency = await bank.get_currency_name(guild)
+            if not await bank.can_spend(challenger, stake):
+                await self._reply(interaction, f"对方余额不足，需要 {stake} {currency}。")
+                return
+            if not await bank.can_spend(interaction.user, stake):
+                await self._reply(interaction, f"你的余额不足，需要 {stake} {currency}。")
+                return
+            # "before" is each player's balance before the stakes were taken; the charged
+            # flags record which stakes were actually taken, and a refund intent uses both.
+            before = [
+                await bank.get_balance(challenger),
+                await bank.get_balance(interaction.user),
+            ]
+            max_balance = await bank.get_max_balance(guild)
+            if max_balance and max(before) + stake > max_balance:
+                # Every refusal runs before the removal, so nothing leaves pending here.
+                await self._reply(interaction, f"押注超出了{currency}上限，无法开始对局。")
+                return
+            if self._unloaded:
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return
+            # Accepting withdraws the accepted challenge and the accepter's own one.
+            own_tokens = [
+                other
+                for other, record in pending.items()
+                if int(record.get("challenger_id") or 0) == user_id
+            ]
+            for own in own_tokens:
+                pending.pop(own)
+            pending.pop(token)
+            await cfg.pending.set(pending)
+            for own in own_tokens + [token]:
+                self._challenges.pop((guild.id, own), None)
+            match = {
+                "p1": challenger_id,
+                "p2": user_id,
+                "stake": stake,
+                "token": secrets.token_hex(8),
+                "before": before,
+                "charged": [False, False],
+            }
+            matches[match["token"]] = match
+            await cfg.matches.set(matches)
+            if self._unloaded:
+                # No stake was taken yet; do not leave an uncharged record behind.
+                matches.pop(match["token"], None)
+                await cfg.matches.set(matches)
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return
+            try:
+                await bank.withdraw_credits(challenger, stake)
+                # A crash between the withdrawal and this write costs that player the refund.
+                match["charged"][0] = True
+                matches[match["token"]] = match
+                await cfg.matches.set(matches)
+                await bank.withdraw_credits(interaction.user, stake)
+                match["charged"][1] = True
+                matches[match["token"]] = match
+                await cfg.matches.set(matches)
+            except Exception:
+                log.exception("rpsarena: withdrawal failed")
+                if await self._reconcile(guild, match):
+                    stored_matches = dict(await cfg.matches() or {})
+                    stored_matches.pop(match["token"], None)
+                    await cfg.matches.set(stored_matches)
+                    error = "扣款失败，押注已退还，对局取消。"
+                else:
+                    error = "扣款失败，押注暂时无法退还，请联系管理员。"
+        if error:
+            await self._reply(interaction, error)
+            await self._refresh(guild)
+            return
+        if self._unloaded:
+            # The reloaded instance saw no match to recover, so refund here instead of
+            # stranding the stakes until the next load.
+            await self._cancel_match(guild, match, "对局异常，押注已退还。")
+            return
+        try:
+            await self._play(guild, match, stored, interaction)
+        except Exception:
+            log.exception("rpsarena: match crashed")
+            if not self._unloaded:
+                await self._cancel_match(guild, match, "对局异常，押注已退还。")
+
+    async def _on_claim(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        reply = ""
+        async with self._lock(guild):
+            data = await self.config.guild(guild).all()
+            if not await self._on_current_panel(interaction, data):
+                return
+            # A global bank shares one balance per user, so the allowance is per user too.
+            claim_cfg = (
+                self.config.user(interaction.user)
+                if await bank.is_global()
+                else self.config.member(interaction.user)
+            )
+            today = _beijing_day(time.time())
+            last = int(await claim_cfg.claim_day() or 0)
+            if last == today:
+                reply = "今天已经领过了，北京时间 00:00 后可以再领。"
+            else:
+                balance = await bank.get_balance(interaction.user)
+                max_balance = await bank.get_max_balance(guild)
+                if max_balance and balance + DAILY_CREDITS > max_balance:
+                    reply = "余额将超过上限，无法领取。"
+                else:
+                    # Mark first, so a crash can never pay this day twice.
+                    await claim_cfg.claim_day.set(today)
+                    try:
+                        await bank.deposit_credits(interaction.user, DAILY_CREDITS)
+                    except Exception:
+                        log.exception(
+                            "rpsarena: daily claim failed for %s in guild %s",
+                            interaction.user.id,
+                            guild.id,
+                        )
+                        await claim_cfg.claim_day.set(last)
+                        reply = "领取失败，请稍后再试。"
+                    else:
+                        currency = await bank.get_currency_name(guild)
+                        new_balance = await bank.get_balance(interaction.user)
+                        reply = (
+                            f"领取成功：+{DAILY_CREDITS} {currency}，当前余额 {new_balance}。"
+                        )
+        await self._reply(interaction, reply)
+
+    async def _on_leaderboard(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        data = await self.config.guild(guild).all()
+        if not await self._on_current_panel(interaction, data):
+            return
+        rows = _standings(
+            await self.config.all_members(guild), int(data.get("season") or 0)
+        )
+        lines = [_rank_line(index + 1, *row) for index, row in enumerate(rows[:10])]
+        own = next((index for index, row in enumerate(rows) if row[0] == interaction.user.id), None)
+        if own is None:
+            lines.append("你还没有战绩")
+        else:
+            lines.append(f"你的排名：{_rank_line(own + 1, *rows[own])}")
+        await self._reply(interaction, "\n".join(lines))
+
+    async def _wait_round(
+        self, round_: ThrowRound, deadline: float
+    ) -> Tuple[Dict[int, str], bool]:
+        timeout = max(0, deadline - asyncio.get_running_loop().time())
+        tasks = [asyncio.create_task(event.wait()) for event in round_.events.values()]
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+        finally:
+            for task in tasks:
+                task.cancel()
+        return dict(round_.choices), bool(pending)
+
+    async def _play(
+        self,
+        guild: discord.Guild,
+        match: dict,
+        challenge_interaction: discord.Interaction,
+        accept_interaction: discord.Interaction,
+    ) -> None:
+        p1 = int(match["p1"])
+        p2 = int(match["p2"])
+        stake = int(match["stake"])
+        token = match.get("token")
+        loop = asyncio.get_running_loop()
+        scores = {p1: 0, p2: 0}
+        round_no = 1
+        ties = 0
+        round_ = ThrowRound((p1, p2))
+        views = [
+            self._throw_view(round_, p1, token),
+            self._throw_view(round_, p2, token),
+        ]
+        try:
+            # A select or first-response interaction shares the None message bucket with
+            # every other view of its kind, so the accepter is deferred and both views
+            # go through followups.
+            await accept_interaction.response.defer()
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not open the match")
+            self._stop_views(views)
+            if not self._unloaded:
+                await self._cancel_match(guild, match, "无法联系双方，押注已退还。")
+            return
+        if not await self._match_live(guild, match):
+            # A reload or a close owns the match now: never post or prompt for it.
+            self._stop_views(views)
+            return
+        message = await self._post_match(guild, match)
+        if message is not None:
+            # Keep the handle: the stored id is only used when recovery has no live message.
+            self._match_messages[token] = message
+            await self._remember_message(guild, match, message.id)
+            async with self._lock(guild):
+                post_record = (await self.config.guild(guild).matches() or {}).get(token)
+            if post_record is None or post_record.get("cancelled") or post_record.get("winner"):
+                # The post landed after a reload or close: the text follows the record, so
+                # a pending or failed refund is never called a refund.
+                if post_record is not None and post_record.get("cancelled"):
+                    if any(bool(flag) for flag in (post_record.get("charged") or [])):
+                        text = "退还押注时找不到玩家，请联系管理员。"
+                    else:
+                        text = (
+                            "对局因重启取消，押注已退回。"
+                            if self._unloaded
+                            else "对局因关闭天梯取消，押注已退回。"
+                        )
+                elif post_record is not None:
+                    text = self._decided_text(post_record)
+                else:
+                    text = (
+                        "对局因重启取消，押注已退回。"
+                        if self._unloaded
+                        else "对局因关闭天梯取消，押注已退回。"
+                    )
+                await self._edit_match_message(guild, post_record or match, text)
+                self._match_messages.pop(token, None)
+                self._stop_views(views)
+                return
+        # The deadline is fixed before the first view of the round is sent: Discord starts each
+        # view's own timeout when it is stored, so waiting from after the send would end late.
+        deadline = loop.time() + THROW_TIMEOUT
+        try:
+            if not await self._match_live(guild, match):
+                self._stop_views(views)
+                return
+            await accept_interaction.followup.send(
+                f"请选择你的出拳（{int(THROW_TIMEOUT)} 秒内）：",
+                view=views[1],
+                ephemeral=True,
+            )
+            if not await self._match_live(guild, match):
+                self._stop_views(views)
+                return
+            await challenge_interaction.followup.send(
+                f"请选择你的出拳（{int(THROW_TIMEOUT)} 秒内）：",
+                view=views[0],
+                ephemeral=True,
+            )
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not open the match")
+            self._stop_views(views)
+            if not self._unloaded:
+                await self._cancel_match(guild, match, "无法联系双方，押注已退还。")
+            return
+        await self._refresh(guild)
+
+        winner_id = 0
+        result = ""
+        while True:
+            picks, timed_out = await self._wait_round(round_, deadline)
+            for view in views:
+                self._round_views.discard(view)
+            if not await self._match_live(guild, match, loaded_only=False):
+                self._stop_views(views)
+                return
+            if len(picks) < 2:
+                if self._unloaded and (not picks or not timed_out):
+                    # The unload cut the round short, or there is no winner to settle.
+                    self._stop_views(views)
+                    return
+                if picks:
+                    winner_id = next(iter(picks))
+                    result = f"<@{winner_id}> 的对手超时"
+                else:
+                    result = "双方超时，押注已退还。"
+                break
+            outcome = _decide(picks[p1], picks[p2])
+            if outcome == "tie":
+                ties += 1
+                if ties >= MAX_TIES:
+                    result = "连续平局，押注已退还。"
+                    break
+                if self._unloaded:
+                    self._stop_views(views)
+                    return
+                await self._edit_match_message(
+                    guild, match, f"第 {round_no} 局平局，重新开始。"
+                )
+                round_ = ThrowRound((p1, p2))
+                views = [
+                    self._throw_view(round_, p1, token),
+                    self._throw_view(round_, p2, token),
+                ]
+                deadline = loop.time() + THROW_TIMEOUT
+                try:
+                    if not await self._match_live(guild, match):
+                        self._stop_views(views)
+                        return
+                    await accept_interaction.followup.send(
+                        "平局，重新出拳：", view=views[1], ephemeral=True
+                    )
+                    if not await self._match_live(guild, match):
+                        self._stop_views(views)
+                        return
+                    await challenge_interaction.followup.send(
+                        "平局，重新出拳：", view=views[0], ephemeral=True
+                    )
+                except discord.HTTPException:
+                    log.exception("rpsarena: could not continue the match")
+                    self._stop_views(views)
+                    result = "无法联系双方，押注已退还。"
+                    break
+                continue
+            ties = 0
+            round_winner = p1 if outcome == "a" else p2
+            round_loser = p2 if round_winner == p1 else p1
+            scores[round_winner] += 1
+            if scores[round_winner] >= 2:
+                winner_id = round_winner
+                result = (
+                    f"<@{winner_id}> 以 {scores[winner_id]}:{scores[round_loser]} 战胜 "
+                    f"<@{round_loser}>"
+                )
+                break
+            if self._unloaded:
+                # Not decided yet: the reloaded instance refunds this match.
+                self._stop_views(views)
+                return
+            round_no += 1
+            await self._edit_match_message(
+                guild,
+                match,
+                f"第 {round_no - 1} 局：<@{round_winner}> 胜，比分 "
+                f"{scores[p1]}:{scores[p2]}。第 {round_no} 局进行中。",
+            )
+            round_ = ThrowRound((p1, p2))
+            views = [
+                self._throw_view(round_, p1, token),
+                self._throw_view(round_, p2, token),
+            ]
+            deadline = loop.time() + THROW_TIMEOUT
+            summary = {
+                viewer: (
+                    f"第 {round_no} 局。上一局你的 {picks[viewer]} "
+                    f"{'战胜' if round_winner == viewer else '不敌'} 对方的 {picks[other]}，"
+                    f"当前比分 你 {scores[viewer]}:{scores[other]} 对方。"
+                )
+                for viewer, other in ((p2, p1), (p1, p2))
+            }
+            try:
+                if not await self._match_live(guild, match):
+                    self._stop_views(views)
+                    return
+                await accept_interaction.followup.send(
+                    f"{summary[p2]} 请选择你的出拳（{int(THROW_TIMEOUT)} 秒内）：",
+                    view=views[1],
+                    ephemeral=True,
+                )
+                if not await self._match_live(guild, match):
+                    self._stop_views(views)
+                    return
+                await challenge_interaction.followup.send(
+                    f"{summary[p1]} 请选择你的出拳（{int(THROW_TIMEOUT)} 秒内）：",
+                    view=views[0],
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                log.exception("rpsarena: could not continue the match")
+                self._stop_views(views)
+                result = "无法联系双方，押注已退还。"
+                break
+
+        if not await self._match_live(guild, match, loaded_only=False):
+            # The record was settled, refunded or cancelled by another path; settle nothing.
+            self._stop_views(views)
+            return
+        if winner_id:
+            # A decided match settles even after an unload: settlement and recovery share
+            # the guild lock, so whichever reads the live record first decides it.
+            await self._settle_match(guild, match, winner_id, stake, result)
+        elif self._unloaded:
+            self._stop_views(views)
+        else:
+            await self._cancel_match(guild, match, result)
+
+    async def _dm_code(self, user_id: int, rank: int, code: str) -> None:
+        user = self.bot.get_user(user_id)
+        if user is None:
+            user = await self.bot.fetch_user(user_id)
+        await user.send(f"猜拳天梯第 {rank} 名奖励兑换码：{code}")
+
+    async def _return_to_pool(self, guild: discord.Guild, amount: int) -> None:
+        if amount:
+            cfg = self.config.guild(guild)
+            await cfg.pool.set(int(await cfg.pool() or 0) + amount)
+
+    async def _pay_payouts(self, guild: discord.Guild, entries):
+        """Pay and clear stored payout entries. The caller holds the guild lock.
+        Returns the paid rows, the codes to DM once the lock is released, the summary
+        notes, and whether every entry was cleared."""
+        cfg = self.config.guild(guild)
+        currency = await bank.get_currency_name(guild)
+        remaining = [dict(entry) for entry in entries]
+        paid = []
+        codes = []
+        notes = []
+        index = 0
+        while index < len(remaining):
+            entry = remaining[index]
+            player_id = int(entry.get("id") or 0)
+            rank = int(entry.get("rank") or 0)
+            amount = int(entry.get("amount") or 0)
+            code = str(entry.get("code") or "")
+            before = int(entry.get("before") or 0)
+            member = _bank_member(guild, player_id)
+            if entry.get("paying"):
+                now = await bank.get_balance(member)
+                if now == before + amount:
+                    # Paid before the crash; the row and the code are still owed.
+                    paid.append((rank, player_id, amount))
+                    if code:
+                        codes.append((player_id, rank, code))
+                    remaining.pop(index)
+                    await cfg.payouts.set(remaining)
+                    continue
+                if now != before:
+                    log.error(
+                        "rpsarena: payout for %s in guild %s moved mid-payout; "
+                        "returning %s to the pool",
+                        player_id,
+                        guild.id,
+                        amount,
+                    )
+                    await self._return_to_pool(guild, amount)
+                    notes.append(
+                        f"{rank}. <@{player_id}> — 余额已变动，{amount} {currency} 已退回奖池"
+                    )
+                    remaining.pop(index)
+                    await cfg.payouts.set(remaining)
+                    continue
+            if amount:
+                max_balance = await bank.get_max_balance(guild)
+                if max_balance and await bank.get_balance(member) + amount > max_balance:
+                    await self._return_to_pool(guild, amount)
+                    notes.append(
+                        f"{rank}. <@{player_id}> — 余额达到上限，{amount} {currency} 已退回奖池"
+                    )
+                    remaining.pop(index)
+                    await cfg.payouts.set(remaining)
+                    continue
+                if not entry.get("paying"):
+                    entry = {**entry, "paying": True}
+                    remaining[index] = entry
+                    await cfg.payouts.set(remaining)
+                try:
+                    await bank.deposit_credits(member, amount)
+                except Exception:
+                    log.exception(
+                        "rpsarena: payout failed for %s in guild %s", player_id, guild.id
+                    )
+                    index += 1
+                    continue  # leave it for the next attempt
+            paid.append((rank, player_id, amount))
+            if code:
+                codes.append((player_id, rank, code))
+            remaining.pop(index)
+            await cfg.payouts.set(remaining)
+        return paid, codes, notes, not remaining
+
+    async def _settle_season(
+        self, guild: discord.Guild, *, force: bool = False, now: Optional[float] = None
+    ) -> bool:
+        """End the current season and pay the promised prizes. Returns False during a live match.
+        Shares nobody claimed, and rounding leftovers, stay in the pool."""
+        cfg = self.config.guild(guild)
+        current = time.time() if now is None else now
+        rows = []
+        deliveries = []
+        notes = []
+        dm_failed = 0
+        started = False
+        async with self._lock(guild):
+            data = await cfg.all()
+            if data.get("matches"):
+                return False
+            if data.get("payouts"):
+                paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
+                    guild, data["payouts"]
+                )
+                rows.extend(paid)
+                deliveries.extend(delivered_codes)
+                notes.extend(failed_notes)
+                data = await cfg.all()
+            if not data.get("payouts") and (
+                force
+                or (
+                    int(data.get("season_end") or 0)
+                    and int(data["season_end"]) <= current
+                )
+            ):
+                season = int(data.get("season") or 0)
+                pool = int(data.get("pool") or 0)
+                codes = data.get("codes") or {}
+                scheduled = {code for _, _, code in deliveries}
+                payouts = []
+                members = await self.config.all_members(guild)
+                for index, row in enumerate(_standings(members, season)[: len(PRIZES)]):
+                    rank = index + 1
+                    amount = pool * PRIZES[index] // 100
+                    code = str(codes.get(str(rank)) or "")
+                    if code in scheduled:
+                        code = ""  # already promised to this run's winner: never reused
+                    if amount == 0 and not code:
+                        continue
+                    before = await bank.get_balance(_bank_member(guild, row[0]))
+                    payouts.append(
+                        {
+                            "id": row[0],
+                            "rank": rank,
+                            "amount": amount,
+                            "code": code,
+                            "before": before,
+                        }
+                    )
+                # One write promises every prize and advances the season, so a crash at any
+                # later point leaves the unpaid entries in payouts for the next attempt.
+                # The group is re-read here so a panel moved by open in the meantime survives.
+                fresh = await cfg.all()
+                await cfg.set(
+                    {
+                        **fresh,
+                        "pool": int(fresh.get("pool") or 0)
+                        - sum(int(entry["amount"]) for entry in payouts),
+                        "season": int(fresh.get("season") or 0) + 1,
+                        "season_end": _next_boundary(current),
+                        "payouts": payouts,
+                    }
+                )
+                started = True
+                paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
+                    guild, payouts
+                )
+                rows.extend(paid)
+                deliveries.extend(delivered_codes)
+                notes.extend(failed_notes)
+        for player_id, rank, code in deliveries:
+            try:
+                await self._dm_code(player_id, rank, code)
+            except Exception:
+                log.exception("rpsarena: could not DM the reward code to %s", player_id)
+                dm_failed += 1
+            else:
+                # A reward code is single-use: forget it once it reached its winner.
+                pending_codes = dict(await cfg.codes())
+                if pending_codes.pop(str(rank), None) is not None:
+                    await cfg.codes.set(pending_codes)
+        currency = await bank.get_currency_name(guild)
+        lines = [
+            f"{rank}. <@{player_id}> — {amount} {currency}"
+            for rank, player_id, amount in rows
+        ]
+        lines.extend(notes)
+        if started:
+            lines.append("新赛季开始，积分已重置")
+        if dm_failed:
+            lines.append(
+                f"有 {dm_failed} 个兑换码因无法私信而未送达，请管理员手动补发"
+            )
+        if lines:
+            data = await cfg.all()
+            channel = self._panel_channel(guild, data)
+            if channel is not None:
+                try:
+                    await channel.send("\n".join(lines))
+                except discord.HTTPException:
+                    log.warning(
+                        "rpsarena: could not post the season summary in guild %s", guild.id
+                    )
+        await self._refresh(guild)
+        return True
+
+    async def _season_tick(self, now: Optional[float] = None) -> None:
+        current = time.time() if now is None else now
+        for guild_id, data in (await self.config.all_guilds()).items():
+            if not int(data.get("channel_id") or 0) or not int(data.get("message_id") or 0):
+                continue
+            if data.get("matches"):
+                continue  # the settlement happens after every match finishes
+            season_end = int(data.get("season_end") or 0)
+            if not data.get("payouts") and not (season_end and season_end <= current):
+                continue
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+            await self._settle_season(guild, now=current)
+
+    async def _open(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if guild is None:
+            raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
+        cfg = self.config.guild(guild)
+        async with self._lock(guild):
+            data = await cfg.all()
+            if data.get("matches"):
+                raise commands.UserFeedbackCheckFailure("有未结算的对局，无法重开天梯。")
+            await cfg.pending.set({})
+            self._forget_challenges(guild.id)
+            await self._delete_panel(guild)
+            await cfg.channel_id.set(0)
+            await cfg.message_id.set(0)
+            if not int(data.get("season_end") or 0):
+                await cfg.season_end.set(_next_boundary())
+            data = await cfg.all()
+            # Held across the send and both writes so a settlement cannot interleave and
+            # rewrite the group from a read taken before the panel moved.
+            embed = await self._embed(guild, data)
+            message = await ctx.send(embed=embed, view=self._view(guild))
+            await cfg.channel_id.set(ctx.channel.id)
+            await cfg.message_id.set(message.id)
+
+    async def _close(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if guild is None:
+            raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
+        cfg = self.config.guild(guild)
+        settled = []
+        failed = False
+        async with self._lock(guild):
+            data = await cfg.all()
+            for token, record in list((data.get("matches") or {}).items()):
+                if not record.get("winner"):
+                    # A cancelled record can never be settled or paid as a win later.
+                    record = {**record, "cancelled": True}
+                    matches = dict(await cfg.matches() or {})
+                    matches[token] = record
+                    await cfg.matches.set(matches)
+                if not await self._reconcile(guild, record):
+                    failed = True
+                    continue
+                matches = dict(await cfg.matches() or {})
+                current = matches.pop(token, record)
+                await cfg.matches.set(matches)
+                settled.append(current)
+            # A cancelled match must stop answering its throw buttons now.
+            cancelled_tokens = {
+                record.get("token") for record in settled if record.get("cancelled")
+            }
+            for view in list(self._round_views):
+                if view.token in cancelled_tokens:
+                    view.stop()
+                    for event in view.round.events.values():
+                        event.set()
+                    self._round_views.discard(view)
+            # The channel is still configured here, so a record without a live handle can
+            # still find its message.
+            for record in settled:
+                if record.get("winner") and not record.get("cancelled"):
+                    text = self._decided_text(record)
+                else:
+                    text = "对局因关闭天梯取消，押注已退回。"
+                await self._edit_match_message(guild, record, text)
+            if not failed:
+                await self._delete_panel(guild)
+                await cfg.pending.set({})
+                await cfg.channel_id.set(0)
+                await cfg.message_id.set(0)
+                self._forget_challenges(guild.id)
+        for record in settled:
+            self._match_messages.pop(record.get("token"), None)
+        if failed:
+            # The refunded matches left the counts changed even though the close was refused.
+            await self._refresh(guild)
+            raise commands.UserFeedbackCheckFailure(
+                "押注暂时无法结清，天梯未关闭，请稍后重试。"
+            )
+
+    @commands.hybrid_group(name="rpsarena", invoke_without_command=True)
+    async def rpsarena(self, ctx: commands.Context) -> None:
+        """猜拳天梯：石头剪刀布排位赛。"""
+        await ctx.send_help()
+
+    @rpsarena.command(name="open")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def rpsarena_open(self, ctx: commands.Context) -> None:
+        """开启猜拳天梯并发布面板（管理员）。"""
+        await self._open(ctx)
+
+    @rpsarena.command(name="close")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def rpsarena_close(self, ctx: commands.Context) -> None:
+        """关闭猜拳天梯，退还未结算的押注（管理员）。"""
+        await self._close(ctx)
+
+    @rpsarena.command(name="settle")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def rpsarena_settle(self, ctx: commands.Context) -> None:
+        """立即结算本赛季（管理员）。"""
+        guild = ctx.guild
+        if guild is None:
+            raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
+        if not await self._settle_season(guild, force=True):
+            raise commands.UserFeedbackCheckFailure("对局进行中，无法结算。")
+        await ctx.send("本赛季已结算。")
+
+    @rpsarena.command(name="code")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def rpsarena_code(
+        self, ctx: commands.Context, rank: int, code: Optional[str] = None
+    ) -> None:
+        """设置或清除某名次的兑换码（管理员）。"""
+        guild = ctx.guild
+        if guild is None:
+            raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
+        if rank < 1 or rank > len(PRIZES):
+            raise commands.UserFeedbackCheckFailure(f"名次必须在 1 到 {len(PRIZES)} 之间。")
+        cfg = self.config.guild(guild)
+        codes = dict(await cfg.codes())
+        if code is None:
+            codes.pop(str(rank), None)
+            await cfg.codes.set(codes)
+            await ctx.send(f"已清除第 {rank} 名的兑换码。")
+        else:
+            codes[str(rank)] = code
+            await cfg.codes.set(codes)
+            await ctx.send(f"已设置第 {rank} 名的兑换码。")
+
+
+async def setup(bot: Red) -> None:
+    await bot.add_cog(RPSArena(bot))

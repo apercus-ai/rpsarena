@@ -1,0 +1,19 @@
+{
+    "author": [
+        "Apercus"
+    ],
+    "name": "rpsarena",
+    "install_msg": "感谢安装猜拳天梯！加载后用 `[p]rpsarena open` 在目标频道发布面板，用 `[p]bankset creditsname` 设置货币名称。完整说明见 https://github.com/apercus-ai/rpsarena",
+    "short": "猜拳天梯",
+    "description": "Red-DiscordBot 的石头剪刀布天梯排位插件：押注走 bank，三局两胜，可多局同时进行，公屏战况不公开出拳，每天北京时间 00:00 按排名结算奖池。",
+    "hidden": false,
+    "install_type": "repo",
+    "requirements": [],
+    "dependencies": [],
+    "required_cogs": {},
+    "tags": [
+        "game",
+        "fun",
+        "bank"
+    ]
+}
