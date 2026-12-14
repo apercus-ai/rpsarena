@@ -153,12 +153,17 @@ class FakeChannel:
     def permissions_for(self, member):
         return member.guild_permissions
 
+    @property
+    def last_message_id(self):
+        return next(reversed(self.messages), None)
+
     async def fetch_message(self, message_id):
         return self.messages[message_id]
 
     async def send(self, content=None, *, embed=None, view=None, **kw):
         FakeChannel.next_message_id += 1
         message = FakeMessage(FakeChannel.next_message_id)
+        message.channel = self
         message.content = content
         message.embed = embed
         message.view = view
@@ -197,6 +202,7 @@ class FakeResponse:
                 "embed": None,
                 "view": None,
                 "ephemeral": ephemeral,
+                "thinking": thinking,
             }
         )
         return None
@@ -255,6 +261,18 @@ class FakeInteraction:
         self.outbox = []
         self.response = FakeResponse(self.outbox)
         self.followup = FakeFollowup(self.outbox)
+
+    async def edit_original_response(self, *, content=None, embed=None, view=None, **kw):
+        self.outbox.append(
+            {
+                "via": "edit_original",
+                "content": content,
+                "embed": embed,
+                "view": view,
+                "ephemeral": True,
+            }
+        )
+        return FakeMessage(0)
 
 
 class FakeCtx:
@@ -373,6 +391,7 @@ async def reset(*, balances=None, **overrides):
     cog._challenges.clear()
     cog._round_views.clear()
     cog._accept_views.clear()
+    cog._temp_views.clear()
     cog._match_messages.clear()
     cog._unloaded = False
     await asyncio.sleep(0)
@@ -761,7 +780,7 @@ async def test_tie_does_not_count_and_match_continues():
     data = await state()
     assert data["matches"] != {}
     message = await live_match_message()
-    await wait_description(message, "第 1 局平局，重新开始。")
+    await wait_description(message, "第 1 局平局，重新出拳。比分 0:0。")
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 990
     assert await member_conf(ALICE).rating() == 0
@@ -2907,12 +2926,18 @@ async def test_two_matches_run_and_settle_independently():
     records = await match_records()
     assert len(records) == 2
     assert panel_message.embed.description == panel_description(running=2)
-    message_a = match_message(next(r for r in records.values() if r["p1"] == ALICE))
-    message_b = match_message(next(r for r in records.values() if r["p1"] == CAROL))
+
+    async def current_cards():
+        # Each game's update can push the other card up in the shared channel.
+        await wait_throw_view(accept_a, BOB)
+        await wait_throw_view(accept_b, DAVE)
+        active = {r["p1"]: match_message(r) for r in (await match_records()).values()}
+        return active[ALICE], active[CAROL]
 
     # Both matches play their three rounds inside the same round windows.
     await play_rounds(challenge_a, accept_a, ALICE, BOB, [("石头", "剪刀")])
     await play_rounds(challenge_b, accept_b, CAROL, DAVE, [("石头", "剪刀")])
+    message_a, message_b = await current_cards()
     await wait_description(
         message_a, f"第 1 局：<@{ALICE}> 胜，比分 1:0。第 2 局进行中。"
     )
@@ -2922,6 +2947,7 @@ async def test_two_matches_run_and_settle_independently():
 
     await play_rounds(challenge_a, accept_a, ALICE, BOB, [("剪刀", "石头")])
     await play_rounds(challenge_b, accept_b, CAROL, DAVE, [("剪刀", "石头")])
+    message_a, message_b = await current_cards()
     await wait_description(
         message_a, f"第 2 局：<@{BOB}> 胜，比分 1:1。第 3 局进行中。"
     )
@@ -3080,12 +3106,23 @@ async def test_accept_select_lists_other_challenges():
 
 
 async def test_public_match_message_updates_per_round():
+    import rpsarena
+
     await reset()
     challenge_inter = await challenge(ALICE)
+    assert len(channel.sent) == 1
+    invite = channel.messages[channel.last_message_id]
+    assert invite.embed.title == "猜拳挑战"
+    assert invite.edits == 0
+    assert isinstance(invite.view, rpsarena.InvitationView)
+
     task, accept_inter = await accept_start(BOB)
     await wait_throw_view(accept_inter, BOB)
     assert len(channel.sent) == 1
-    posted = channel.sent[0]["embed"]
+    message = await live_match_message()
+    assert message.id == invite.id
+    assert message.view is None
+    posted = message.embed
     assert posted.title == "对阵"
     assert [(field.name, field.value) for field in posted.fields] == [
         ("挑战方", f"<@{ALICE}>"),
@@ -3093,24 +3130,29 @@ async def test_public_match_message_updates_per_round():
         ("押注", "10 credits"),
     ]
     assert posted.description == "第 1 局进行中"
-    message = await live_match_message()
-    assert message.edits == 0
+    assert message.edits == 1
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
     await wait_description(
         message, f"第 1 局：<@{ALICE}> 胜，比分 1:0。第 2 局进行中。"
     )
-    assert message.edits == 1
+    assert len(channel.sent) == 1
+    assert message.edits == 2
+    assert message.view is None
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "石头")])
-    await wait_description(message, "第 2 局平局，重新开始。")
-    assert message.edits == 2
+    await wait_description(message, "第 2 局平局，重新出拳。比分 1:0。")
+    assert len(channel.sent) == 1
+    assert message.edits == 3
+    assert message.view is None
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")])
     await wait_description(
         message, f"第 2 局：<@{BOB}> 胜，比分 1:1。第 3 局进行中。"
     )
-    assert message.edits == 3
+    assert len(channel.sent) == 1
+    assert message.edits == 4
+    assert message.view is None
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
     await asyncio.wait_for(task, 5)
@@ -3119,10 +3161,18 @@ async def test_public_match_message_updates_per_round():
         f"<@{ALICE}> 以 2:1 战胜 <@{BOB}>，赢得 18 credits，2 进入奖池"
     )
     assert f"<@{ALICE}> +16 分，<@{BOB}> 0 分" in final
-    assert message.edits == 4
-    assert len(channel.sent) == 1
+    assert message.edits == 5
+    assert message.view is None
+    assert len(channel.sent) == 2
+    result_msg = channel.messages[channel.last_message_id]
+    result = result_msg.embed
+    assert result.title == "本场赛果"
+    assert isinstance(result_msg.view, rpsarena.NextChallengeView)
+    assert f"<@{ALICE}> 以 2:1 战胜 <@{BOB}>" in result.description
+    assert "胜者获得 18 credits" in result.description
+    assert f"<@{ALICE}> +16 分，<@{BOB}> 0 分" in result.description
 
-    public = [posted.title, posted.description or ""]
+    public = [posted.title, posted.description or "", result.description]
     public += [f"{field.name} {field.value}" for field in posted.fields]
     public += [embed.description or "" for embed in message.history if embed is not None]
     public += [panel_message.embed.description or ""]
@@ -3439,12 +3489,17 @@ async def test_refused_close_refreshes_panel():
 
 
 async def test_unload_during_defer_posts_no_match_message():
-    # F3: a reload before the public message is posted leaves no stale match message.
+    # F3: a reload before the match message is updated leaves no stale active match message.
     import rpsarena
 
     await reset()
     await challenge(ALICE)
-    token = next(iter((await state())["pending"]))
+    pending = (await state())["pending"]
+    token, record = next(iter(pending.items()))
+    inv = channel.messages[record["message_id"]]
+    sent_before = len(channel.sent)
+    assert inv.edits == 0
+
     press_inter = await press_accept(BOB)
     select = accept_view(press_inter).children[0]
     select._values = [token]
@@ -3465,7 +3520,11 @@ async def test_unload_during_defer_posts_no_match_message():
         await asyncio.wait_for(task, 5)
     finally:
         accept_inter.response.defer = real_defer
-    assert channel.sent == []
+    assert len(channel.sent) == sent_before
+    assert inv.edits == 1
+    assert inv.embed.title == "对阵"
+    assert inv.embed.description == "对局因重启取消，押注已退回。"
+    assert not any(embed and "进行中" in (embed.description or "") for embed in inv.history)
     assert not any(
         isinstance(entry.get("view"), rpsarena.ThrowView)
         for entry in accept_inter.outbox + press_inter.outbox
@@ -3507,7 +3566,7 @@ async def test_unload_before_throw_prompts_stops_match():
     finally:
         cog._remember_message = real_remember
     assert len(channel.sent) == 1
-    assert channel.sent[0]["embed"].title == "对阵"
+    assert channel.sent[0]["embed"].title == "猜拳挑战"
     public = next(message for message in channel.messages.values() if message.id != MESSAGE_ID)
     assert public.embed.description == "对局因重启取消，押注已退回。"
     assert not any(
@@ -3704,6 +3763,10 @@ async def test_failed_message_id_write_still_edits_final_text():
     await reset()
     challenge_inter = await challenge(ALICE)
     token = next(iter((await state())["pending"]))
+    # Simulate a challenge without a public invitation, so the match needs a new post.
+    pending = (await state())["pending"]
+    channel.messages.pop(pending[token].pop("message_id"))
+    await cog.config.guild(guild).pending.set(pending)
     press_inter = await press_accept(BOB)
     select = accept_view(press_inter).children[0]
     select._values = [token]
@@ -4081,20 +4144,22 @@ async def test_post_after_reload_gets_restart_text():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
 
-    async def send_after_reload(*args, **kwargs):
+    async def edit_after_reload(*args, **kwargs):
+        invitation.edit = real_edit
         cog.cog_unload()
         fresh = rpsarena.RPSArena(bot)
         await fresh._recover_guild(guild)
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_reload
+    invitation.edit = edit_after_reload
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     public = [m for m in channel.messages.values() if m.id != MESSAGE_ID]
     assert len(public) == 1
     assert public[0].embed.description == "对局因重启取消，押注已退回。"
@@ -4121,18 +4186,20 @@ async def test_post_after_close_gets_cancel_text():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
 
-    async def send_after_close(*args, **kwargs):
+    async def edit_after_close(*args, **kwargs):
+        invitation.edit = real_edit
         await cog._close(type("Ctx", (), {"guild": guild})())
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_close
+    invitation.edit = edit_after_close
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     public = [m for m in channel.messages.values() if m.id != MESSAGE_ID]
     assert len(public) == 1
     assert public[0].embed.description == "对局因关闭天梯取消，押注已退回。"
@@ -4291,10 +4358,12 @@ async def test_close_during_post_with_failed_refund_keeps_record():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
     real_deposit = bank.deposit_credits
 
-    async def send_after_failed_close(*args, **kwargs):
+    async def edit_after_failed_close(*args, **kwargs):
+        invitation.edit = real_edit
         async def deposit(member, amount):
             if member.id == BOB:
                 raise RuntimeError("storage down")
@@ -4308,14 +4377,14 @@ async def test_close_during_post_with_failed_refund_keeps_record():
                 pass
         finally:
             bank.deposit_credits = real_deposit
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_failed_close
+    invitation.edit = edit_after_failed_close
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     public = [m for m in channel.messages.values() if m.id != MESSAGE_ID]
     assert len(public) == 1
     assert "押注已退回" not in public[0].embed.description
@@ -4479,10 +4548,12 @@ async def test_late_post_exit_stops_unsent_views():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
     real_deposit = bank.deposit_credits
 
-    async def send_after_failed_close(*args, **kwargs):
+    async def edit_after_failed_close(*args, **kwargs):
+        invitation.edit = real_edit
         async def deposit(member, amount):
             if member.id == BOB:
                 raise RuntimeError("storage down")
@@ -4496,14 +4567,14 @@ async def test_late_post_exit_stops_unsent_views():
                 pass
         finally:
             bank.deposit_credits = real_deposit
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_failed_close
+    invitation.edit = edit_after_failed_close
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     assert cog._round_views == set()
 
 
@@ -6428,7 +6499,7 @@ async def test_slash_open_defers_public_and_posts_panel():
     assert entry["ephemeral"] is False
 
 
-async def test_slash_challenge_and_accept_never_defer():
+async def test_slash_challenge_modal_and_accept_defer_behavior():
     import rpsarena
 
     await reset()
@@ -6436,9 +6507,39 @@ async def test_slash_challenge_and_accept_never_defer():
     ctx, inter = slash_ctx(ALICE)
     await group.get_command("挑战").callback(cog, ctx)
     assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
-    assert any(entry["via"] == "response_modal" for entry in inter.outbox)
+    modal = next(
+        entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
+    )
 
-    await challenge(ALICE)
+    # Invalid stake fails before deferring.
+    bad_submit = FakeInteraction(members[ALICE])
+    bad_submit.message = None
+    modal.stake._value = "99"
+    modal.wait_minutes._value = None
+    await modal.on_submit(bad_submit)
+    assert not any(entry["via"] == "response_defer" for entry in bad_submit.outbox)
+    assert [entry["via"] for entry in bad_submit.outbox] == ["response"]
+
+    # Valid submission defers with thinking=True and resolves via edit_original_response.
+    valid_submit = FakeInteraction(members[ALICE])
+    valid_submit.message = None
+    modal.stake._value = "10"
+    modal.wait_minutes._value = None
+    await modal.on_submit(valid_submit)
+    assert [entry["via"] for entry in valid_submit.outbox] == ["response_defer", "edit_original"]
+    assert valid_submit.outbox[0]["ephemeral"] is True
+    assert valid_submit.outbox[0]["thinking"] is True
+    assert "挑战已发起" in valid_submit.outbox[1]["content"]
+
+    # Duplicate submission after defer also resolves via edit_original_response (no followup).
+    dup_submit = FakeInteraction(members[ALICE])
+    dup_submit.message = None
+    modal.stake._value = "10"
+    modal.wait_minutes._value = None
+    await modal.on_submit(dup_submit)
+    assert [entry["via"] for entry in dup_submit.outbox] == ["response_defer", "edit_original"]
+    assert "你已有挑战正在等待应战" in dup_submit.outbox[1]["content"]
+
     ctx, inter = slash_ctx(BOB)
     await group.get_command("应战").callback(cog, ctx)
     assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
@@ -6643,6 +6744,672 @@ async def test_coded_entry_cap_returns_to_pool():
 
 
 
+async def test_public_invite_lifecycle_accept_and_cancel():
+    import rpsarena
+
+    await reset()
+    assert await cog._cancel_pending(None, ALICE) == "只能在服务器中使用。"
+    challenge_inter = await challenge(ALICE, stake=10, wait=2)
+    pending = (await state())["pending"]
+    token, record = next(iter(pending.items()))
+    invite = channel.messages[record["message_id"]]
+    deadline = int(record["at"] + record["wait"])
+    assert invite.embed.title == "猜拳挑战"
+    assert f"<@{ALICE}>" in invite.embed.description
+    assert [(f.name, f.value) for f in invite.embed.fields] == [
+        ("双方各押", "10 credits"),
+        ("胜者获得", "18 credits"),
+        ("截止时间", f"<t:{deadline}:R>"),
+    ]
+    view = invite.view
+    assert isinstance(view, rpsarena.InvitationView)
+    links = [c for c in view.children if getattr(c, "url", None)]
+    assert len(links) == 1
+    assert links[0].label == "返回大厅"
+    assert links[0].url == f"https://discord.com/channels/{GUILD_ID}/{CHANNEL_ID}/{MESSAGE_ID}"
+
+    # Non-challenger cannot cancel via the public invitation button.
+    bob_cancel = FakeInteraction(members[BOB])
+    bob_cancel.message = invite
+    await press(view, "取消挑战", bob_cancel)
+    assert any("只有发起者可以取消这条挑战" in t for t in texts(bob_cancel))
+    assert token in (await state())["pending"]
+    assert invite.edits == 0
+
+    # Challenger cancels via the public invitation button.
+    alice_cancel = FakeInteraction(members[ALICE])
+    alice_cancel.message = invite
+    await press(view, "取消挑战", alice_cancel)
+    assert any("已取消你的挑战" in t for t in texts(alice_cancel))
+    assert (await state())["pending"] == {}
+    assert invite.embed.title == "挑战已取消"
+    assert f"<t:{deadline}:R>" in invite.embed.description
+    assert isinstance(invite.view, rpsarena.NextChallengeView)
+
+    # Clicking accept on the cancelled invitation is refused.
+    bob_late = FakeInteraction(members[BOB])
+    bob_late.message = invite
+    await press(view, "接受挑战", bob_late)
+    assert any("挑战已失效" in t for t in texts(bob_late))
+
+    # One-click accept starts and settles a match cleanly.
+    challenge_inter = await challenge(ALICE, stake=10)
+    pending = (await state())["pending"]
+    token, record = next(iter(pending.items()))
+    invite = channel.messages[record["message_id"]]
+    accept_inter = FakeInteraction(members[BOB])
+    accept_inter.message = invite
+    task = asyncio.create_task(press(invite.view, "接受挑战", accept_inter))
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    assert invite.embed.title == "对阵"
+    assert invite.view is None
+    assert await balance(ALICE) == 1008
+    assert await balance(BOB) == 990
+    assert (await state())["pool"] == 2
+    assert channel.messages[channel.last_message_id].embed.title == "本场赛果"
+
+
+async def test_public_invite_lifecycle_expire_reopen_close_season_reload():
+    import rpsarena
+
+    # 1. Expiry
+    await reset()
+    rpsarena.WAIT_UNIT = 0.05
+    await challenge(ALICE, stake=10, wait=1)
+    record = next(iter((await state())["pending"].values()))
+    inv = channel.messages[record["message_id"]]
+    await asyncio.sleep(0.15)
+    assert (await state())["pending"] == {}
+    assert inv.embed.title == "挑战已过期"
+    assert f"<t:{int(record['at'] + record['wait'])}:R>" in inv.embed.description
+    assert isinstance(inv.view, rpsarena.NextChallengeView)
+
+    # 2. Reopen (_open)
+    await reset()
+    await challenge(ALICE, stake=10)
+    inv_reopen = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    await cog._open(FakeCtx(guild, channel, members[ALICE]))
+    assert (await state())["pending"] == {}
+    assert inv_reopen.embed.title == "大厅已重开"
+    assert inv_reopen.view is None
+
+    # 3. Close (_close)
+    await reset()
+    await challenge(ALICE, stake=10)
+    inv_close = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    await cog._close(type("Ctx", (), {"guild": guild})())
+    assert (await state())["pending"] == {}
+    assert inv_close.embed.title == "天梯已关闭"
+    assert inv_close.view is None
+
+    # 4. Season settlement
+    await reset(season=1, season_end=int(time.time()) - 1)
+    await challenge(ALICE, stake=10)
+    inv_season = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    await cog._settle_season(guild, force=True)
+    assert (await state())["pending"] == {}
+    assert inv_season.embed.title == "赛季已结束"
+    assert isinstance(inv_season.view, rpsarena.NextChallengeView)
+
+    # 5. Reload (cached guild) and deferred _recover_when_ready (uncached guild)
+    await reset()
+    await challenge(ALICE, stake=10)
+    inv_reload = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    fresh = rpsarena.RPSArena(bot)
+    patch_guild_lookup()
+    try:
+        await fresh.cog_load()
+    finally:
+        unpatch_guild_lookup()
+        fresh.cog_unload()
+    assert (await state())["pending"] == {}
+    assert inv_reload.embed.title == "重启后挑战已失效"
+    assert isinstance(inv_reload.view, rpsarena.NextChallengeView)
+
+    await reset()
+    await challenge(ALICE, stake=10)
+    inv_deferred = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    fresh2 = rpsarena.RPSArena(bot)
+    bot.get_guild = lambda gid: None
+
+    async def ready_now():
+        return None
+
+    bot.wait_until_ready = ready_now
+    try:
+        await fresh2.cog_load()
+        assert inv_deferred.edits == 0
+        patch_guild_lookup()
+        await asyncio.wait_for(fresh2._recovery_task, 5)
+    finally:
+        unpatch_guild_lookup()
+        del bot.wait_until_ready
+        fresh2.cog_unload()
+    assert inv_deferred.embed.title == "重启后挑战已失效"
+    assert isinstance(inv_deferred.view, rpsarena.NextChallengeView)
+
+
+async def test_invite_accept_money_refund_and_concurrency():
+    import rpsarena
+
+    # Self-accept on public invitation refused.
+    await reset()
+    await challenge(ALICE, stake=10)
+    inv = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    self_inter = FakeInteraction(members[ALICE])
+    self_inter.message = inv
+    await press(inv.view, "接受挑战", self_inter)
+    assert any("不能应战自己的挑战" in t for t in texts(self_inter))
+    assert len((await state())["pending"]) == 1
+
+    # Concurrent one-click accepts: only one match starts, stakes withdrawn once.
+    bob_inter = FakeInteraction(members[BOB])
+    bob_inter.message = inv
+    carol_inter = FakeInteraction(members[CAROL])
+    carol_inter.message = inv
+    t_bob = asyncio.create_task(press(inv.view, "接受挑战", bob_inter))
+    t_carol = asyncio.create_task(press(inv.view, "接受挑战", carol_inter))
+    await asyncio.sleep(0.05)
+    records = await match_records()
+    assert len(records) == 1
+    match = next(iter(records.values()))
+    winner_inter = bob_inter if match["p2"] == BOB else carol_inter
+    loser_inter = carol_inter if match["p2"] == BOB else bob_inter
+    assert any("挑战已失效" in t for t in texts(loser_inter))
+    assert await balance(ALICE) == 990
+    assert await balance(match["p2"]) == 990
+    assert await balance(CAROL if match["p2"] == BOB else BOB) == 1000
+    # Cleanly finish via timeout or throw: cancel via close so balances restore.
+    await cog._close(type("Ctx", (), {"guild": guild})())
+    await asyncio.gather(t_bob, t_carol)
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    assert await balance(CAROL) == 1000
+
+    # Concurrent invite button accept + panel select accept.
+    await reset()
+    challenge_inter = await challenge(ALICE, stake=10)
+    token = next(iter((await state())["pending"]))
+    inv = channel.messages[(await state())["pending"][token]["message_id"]]
+    panel_press = await press_accept(CAROL)
+    select = accept_view(panel_press).children[0]
+    select._values = [token]
+    carol_panel_inter = FakeInteraction(members[CAROL])
+    carol_panel_inter.message = None
+    bob_btn_inter = FakeInteraction(members[BOB])
+    bob_btn_inter.message = inv
+    t1 = asyncio.create_task(press(inv.view, "接受挑战", bob_btn_inter))
+    t2 = asyncio.create_task(select.callback(carol_panel_inter))
+    await asyncio.sleep(0.05)
+    assert len(await match_records()) == 1
+    await cog._close(type("Ctx", (), {"guild": guild})())
+    await asyncio.gather(t1, t2)
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    assert await balance(CAROL) == 1000
+
+    # Withdrawal failure during one-click accept refunds first player and closes both invites.
+    await reset()
+    await challenge(ALICE, stake=10)
+    await challenge(BOB, stake=10)
+    pending = (await state())["pending"]
+    alice_tok = next(k for k, v in pending.items() if v["challenger_id"] == ALICE)
+    bob_tok = next(k for k, v in pending.items() if v["challenger_id"] == BOB)
+    alice_inv = channel.messages[pending[alice_tok]["message_id"]]
+    bob_inv = channel.messages[pending[bob_tok]["message_id"]]
+    real_withdraw = bank.withdraw_credits
+
+    async def fail_second(member, amount):
+        if member.id == BOB:
+            raise RuntimeError("bank down")
+        return await real_withdraw(member, amount)
+
+    bank.withdraw_credits = fail_second
+    fail_inter = FakeInteraction(members[BOB])
+    fail_inter.message = alice_inv
+    try:
+        await press(alice_inv.view, "接受挑战", fail_inter)
+    finally:
+        bank.withdraw_credits = real_withdraw
+    assert any("扣款失败，押注已退还" in t for t in texts(fail_inter))
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    assert (await state())["pending"] == {}
+    assert (await state())["matches"] == {}
+    assert bob_inv.embed.title == "挑战已取消"
+    assert alice_inv.embed.title == "扣款失败，挑战已取消"
+
+    # 3-tie refund via one-click accept.
+    await reset()
+    challenge_inter = await challenge(ALICE, stake=10)
+    inv = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    accept_inter = FakeInteraction(members[BOB])
+    accept_inter.message = inv
+    t = asyncio.create_task(press(inv.view, "接受挑战", accept_inter))
+    await play_rounds(
+        challenge_inter,
+        accept_inter,
+        ALICE,
+        BOB,
+        [("石头", "石头"), ("剪刀", "剪刀"), ("布", "布")],
+    )
+    await asyncio.wait_for(t, 5)
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+    assert (await state())["pool"] == 0
+    assert "连续平局，押注已退还。" in channel.messages[channel.last_message_id].embed.description
+
+
+async def test_accept_invite_edit_failure_does_not_strand_match():
+    await reset()
+    challenge_inter = await challenge(ALICE, stake=10)
+    await challenge(BOB, stake=10)
+    pending = (await state())["pending"]
+    alice_tok = next(k for k, v in pending.items() if v["challenger_id"] == ALICE)
+    bob_tok = next(k for k, v in pending.items() if v["challenger_id"] == BOB)
+    alice_inv = channel.messages[pending[alice_tok]["message_id"]]
+    bob_inv = channel.messages[pending[bob_tok]["message_id"]]
+
+    async def boom_edit(*args, **kwargs):
+        assert not cog._lock(guild).locked()
+        raise RuntimeError("discord edit failed")
+
+    bob_inv.edit = boom_edit
+    accept_inter = FakeInteraction(members[BOB])
+    accept_inter.message = alice_inv
+    task = asyncio.create_task(press(alice_inv.view, "接受挑战", accept_inter))
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 1008
+    assert await balance(BOB) == 990
+
+    # Stale challenge whose _end_invites edit raises RuntimeError still cleans pending and replies.
+    await reset()
+    await challenge(ALICE, stake=10)
+    pending = (await state())["pending"]
+    tok = next(iter(pending))
+    inv = channel.messages[pending[tok]["message_id"]]
+    cog._challenges.pop((GUILD_ID, tok), None)
+    inv.edit = boom_edit
+    bob_inter = FakeInteraction(members[BOB])
+    bob_inter.message = inv
+    await press(inv.view, "接受挑战", bob_inter)
+    assert any("挑战已失效" in t for t in texts(bob_inter))
+    assert (await state())["pending"] == {}
+    assert not cog._lock(guild).locked()
+
+
+async def test_round_repost_after_50_messages_and_failure_paths():
+    # 1. Buried card reposts after 50 chat messages (win + tie) and deletes old card.
+    await reset()
+    challenge_inter = await challenge(ALICE, stake=10)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    m1 = await live_match_message()
+
+    for i in range(50):
+        await channel.send(f"chat-{i}")
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+    await wait_throw_view(accept_inter, BOB)
+    m2 = await live_match_message()
+    assert m2.id != m1.id
+    assert m2.id == channel.last_message_id
+    assert m1.deleted is True
+    assert "比分 1:0" in m2.embed.description
+
+    for i in range(50):
+        await channel.send(f"chat-tie-{i}")
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "石头")])
+    await wait_throw_view(accept_inter, BOB)
+    m3 = await live_match_message()
+    assert m3.id != m2.id
+    assert m3.id == channel.last_message_id
+    assert m2.deleted is True
+    assert "第 2 局平局，重新出拳。比分 1:0。" in m3.embed.description
+
+    for i in range(50):
+        await channel.send(f"chat-end-{i}")
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+    await asyncio.wait_for(task, 5)
+    assert channel.messages[channel.last_message_id].embed.title == "本场赛果"
+    assert await balance(ALICE) == 1008
+    assert await balance(BOB) == 990
+
+    # 2. channel.send raising RuntimeError / OSError or bank.get_currency_name raising RuntimeError
+    # during buried round repost does NOT cancel the match.
+    for exc in (RuntimeError("send down"), OSError("socket reset"), "currency"):
+        await reset()
+        challenge_inter = await challenge(ALICE, stake=10)
+        task, accept_inter = await accept_start(BOB)
+        await wait_throw_view(accept_inter, BOB)
+        m_old = await live_match_message()
+        await channel.send("bury card")
+
+        real_send = channel.send
+        real_currency = bank.get_currency_name
+
+        if exc == "currency":
+            async def fail_currency(g):
+                raise RuntimeError("currency down")
+            bank.get_currency_name = fail_currency
+        else:
+            async def fail_send(*args, **kwargs):
+                raise exc
+            channel.send = fail_send
+
+        try:
+            await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+            await wait_throw_view(accept_inter, BOB)
+        finally:
+            channel.send = real_send
+            bank.get_currency_name = real_currency
+
+        assert (await state())["matches"] != {}
+        if exc != "currency":
+            assert "比分 1:0" in m_old.embed.description
+        await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+        await asyncio.wait_for(task, 5)
+        assert await balance(ALICE) == 1008
+        assert await balance(BOB) == 990
+
+    # 3. _remember_message returning False deletes the newly posted card and keeps old card.
+    await reset()
+    challenge_inter = await challenge(ALICE, stake=10)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    m_old = await live_match_message()
+    await channel.send("bury card")
+    before_count = len(channel.sent)
+    real_remember = cog._remember_message
+
+    async def fake_remember(g, m, mid):
+        return False
+
+    cog._remember_message = fake_remember
+    try:
+        await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+        await wait_throw_view(accept_inter, BOB)
+    finally:
+        cog._remember_message = real_remember
+    assert len(channel.sent) == before_count + 1
+    new_card = channel.messages[channel.last_message_id]
+    assert new_card.deleted is True
+    assert m_old.deleted is False
+    assert "比分 1:0" in m_old.embed.description
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+    await asyncio.wait_for(task, 5)
+    assert await balance(ALICE) == 1008
+
+    # 4. old_card.delete raising RuntimeError / OSError does NOT cancel the match.
+    for exc in (RuntimeError("delete down"), OSError("delete io")):
+        await reset()
+        challenge_inter = await challenge(ALICE, stake=10)
+        task, accept_inter = await accept_start(BOB)
+        await wait_throw_view(accept_inter, BOB)
+        m_old = await live_match_message()
+
+        async def fail_delete():
+            raise exc
+
+        m_old.delete = fail_delete
+        await channel.send("bury card")
+        await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+        await wait_throw_view(accept_inter, BOB)
+        m_new = await live_match_message()
+        assert m_new.id != m_old.id
+        await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+        await asyncio.wait_for(task, 5)
+        assert await balance(ALICE) == 1008
+        assert await balance(BOB) == 990
+
+
+async def test_post_result_failure_falls_back_to_match_card():
+    import rpsarena
+
+    # 1. Win settlement fallback when _post_result fails.
+    await reset()
+    challenge_inter = await challenge(ALICE, stake=10)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    card = await live_match_message()
+    real_send = channel.send
+
+    async def fail_send(*args, **kwargs):
+        raise RuntimeError("cannot post result")
+
+    channel.send = fail_send
+    try:
+        await play_rounds(
+            challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+        )
+        await asyncio.wait_for(task, 5)
+    finally:
+        channel.send = real_send
+    assert isinstance(card.view, rpsarena.NextChallengeView)
+    assert f"<@{ALICE}> 以 2:0 战胜 <@{BOB}>" in card.embed.description
+    assert panel_message.embed.description == panel_description(running=0)
+    assert await balance(ALICE) == 1008
+    assert await balance(BOB) == 990
+    assert (await state())["pool"] == 2
+
+    # 2. Timeout refund cancel fallback when _post_result fails with OSError.
+    await reset()
+    rpsarena.THROW_TIMEOUT = 0.1
+    await challenge(ALICE, stake=10)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    card = await live_match_message()
+    real_send = channel.send
+
+    async def fail_os(*args, **kwargs):
+        raise OSError("network error")
+
+    channel.send = fail_os
+    try:
+        await asyncio.wait_for(task, 5)
+    finally:
+        channel.send = real_send
+        rpsarena.THROW_TIMEOUT = 20.0
+    assert isinstance(card.view, rpsarena.NextChallengeView)
+    assert card.embed.description == "双方超时，押注已退还。"
+    assert panel_message.embed.description == panel_description(running=0)
+    assert await balance(ALICE) == 1000
+    assert await balance(BOB) == 1000
+
+
+async def test_season_settlement_delivers_codes_when_end_invites_fails():
+    await reset(
+        season=1,
+        season_end=int(time.time()) - 1,
+        pool=100,
+        codes={"1": ["CODE-FAIL-INV"]},
+    )
+    await set_ranking(200, 1)(ALICE)
+    await member_conf(ALICE).season.set(1)
+    await challenge(BOB, stake=10)
+    real_end = cog._end_invites
+
+    async def fail_end(*args, **kwargs):
+        raise RuntimeError("edit failed")
+
+    cog._end_invites = fail_end
+    bot.get_user = lambda user_id: members.get(user_id)
+    patch_guild_lookup()
+    try:
+        await cog._settle_season(guild, force=True)
+    finally:
+        cog._end_invites = real_end
+        unpatch_guild_lookup()
+        del bot.get_user
+    assert members[ALICE].dms == [code_dm("CODE-FAIL-INV")]
+    assert (await state())["codes"] == {}
+    assert any(
+        "新赛季开始，积分已重置" in (post["content"] or "") for post in channel.sent
+    )
+    assert await balance(ALICE) == 1025
+
+
+async def test_next_challenge_button_refused_when_closed_or_reloaded():
+    import rpsarena
+
+    # Closed ladder: both persistent cog._again and temporary NextChallengeView refuse.
+    await reset(channel_id=0, message_id=0)
+    temp_view = cog._track_view(
+        rpsarena.NextChallengeView(cog, rpsarena._lobby_link(GUILD_ID, {"channel_id": CHANNEL_ID, "message_id": MESSAGE_ID}))
+    )
+    for view in (cog._again, temp_view):
+        inter = FakeInteraction(members[ALICE])
+        inter.message = FakeMessage(999999)
+        await press(view, "发起挑战", inter)
+        assert any("天梯尚未开启" in t for t in texts(inter))
+        assert not any(entry["via"] == "response_modal" for entry in inter.outbox)
+
+    # Unloaded cog stops tracked InvitationView and NextChallengeView and refuses before StakeModal.
+    await reset()
+    await challenge(ALICE, stake=10)
+    inv_msg = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
+    inv_view = inv_msg.view
+    temp_view = cog._track_view(
+        rpsarena.NextChallengeView(cog, rpsarena._lobby_link(GUILD_ID, {"channel_id": CHANNEL_ID, "message_id": MESSAGE_ID}))
+    )
+    cog.cog_unload()
+    try:
+        assert cog._again.is_finished() is True
+        assert inv_view.is_finished() is True
+        assert temp_view.is_finished() is True
+        posted = await cog._post_result(guild, await state(), "赛果")
+        assert posted is True
+        post_result_msg = channel.messages[channel.last_message_id]
+        assert isinstance(post_result_msg.view, rpsarena.NextChallengeView)
+        assert post_result_msg.view.is_finished() is True
+        for view in (cog._again, temp_view):
+            inter = FakeInteraction(members[BOB])
+            inter.message = FakeMessage(999998)
+            await press(view, "发起挑战", inter)
+            assert any("天梯正在重启" in t for t in texts(inter))
+            assert not any(entry["via"] == "response_modal" for entry in inter.outbox)
+    finally:
+        cog._unloaded = False
+        cog._again = rpsarena.NextChallengeView(cog)
+
+
+async def test_on_stake_modal_edits_original_response_no_thinking_ghost():
+    import rpsarena
+
+    await reset()
+    # 1. Valid submission -> defer(ephemeral=True, thinking=True) + edit_original_response, 0 followups.
+    dup_modal = await challenge_modal(ALICE)
+    ok_inter = await challenge(ALICE, stake=10)
+    assert [e["via"] for e in ok_inter.outbox] == ["response_defer", "edit_original"]
+    assert ok_inter.outbox[0]["thinking"] is True
+    assert ok_inter.outbox[0]["ephemeral"] is True
+    assert "挑战已发起" in ok_inter.outbox[1]["content"]
+
+    # 2. Duplicate challenge -> edit_original, 0 followups.
+    dup_inter = await submit_stake(ALICE, 10, modal=dup_modal)
+    assert [e["via"] for e in dup_inter.outbox] == ["response_defer", "edit_original"]
+    assert "你已有挑战正在等待应战" in dup_inter.outbox[1]["content"]
+
+    # 3. Insufficient balance -> edit_original, 0 followups.
+    await bank.set_balance(members[CAROL], 2)
+    poor_inter = await challenge(CAROL, stake=10)
+    assert [e["via"] for e in poor_inter.outbox] == ["response_defer", "edit_original"]
+    assert "你的余额不足" in poor_inter.outbox[1]["content"]
+
+    # 4. Busy player -> edit_original, 0 followups.
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    busy_modal = rpsarena.StakeModal(cog, guild, MESSAGE_ID)
+    busy_inter = await submit_stake(ALICE, 10, modal=busy_modal)
+    assert [e["via"] for e in busy_inter.outbox] == ["response_defer", "edit_original"]
+    assert "你已有对局正在进行" in busy_inter.outbox[1]["content"]
+
+    # 5. Stale / closed panel -> edit_original, 0 followups.
+    stale_modal = rpsarena.StakeModal(cog, guild, MESSAGE_ID + 777)
+    stale_inter = await submit_stake(DAVE, 10, modal=stale_modal)
+    assert [e["via"] for e in stale_inter.outbox] == ["response_defer", "edit_original"]
+    assert "这个面板已失效" in stale_inter.outbox[1]["content"]
+
+    # 6. Unloaded cog -> edit_original, 0 followups.
+    cog._unloaded = True
+    try:
+        unloaded_modal = rpsarena.StakeModal(cog, guild, MESSAGE_ID)
+        unloaded_inter = await submit_stake(DAVE, 10, modal=unloaded_modal)
+        assert [e["via"] for e in unloaded_inter.outbox] == ["response_defer", "edit_original"]
+        assert "天梯正在重启" in unloaded_inter.outbox[1]["content"]
+    finally:
+        cog._unloaded = False
+
+    # 7. ThrowView prompts for the live match still arrive via followup.
+    await play_rounds(ok_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")])
+    await asyncio.wait_for(task, 5)
+    assert any(
+        e["via"] == "followup" and isinstance(e.get("view"), rpsarena.ThrowView)
+        for e in ok_inter.outbox
+    )
+
+    # 8. Unload during _post_invite does not persist pending/expiry and resolves via edit_original.
+    await reset()
+    real_post_invite = cog._post_invite
+
+    async def post_then_unload(*args, **kwargs):
+        msg = await real_post_invite(*args, **kwargs)
+        cog.cog_unload()
+        return msg
+
+    cog._post_invite = post_then_unload
+    unload_post_inter = None
+    try:
+        unload_post_inter = await challenge(ALICE, stake=10)
+    finally:
+        cog._post_invite = real_post_invite
+        cog._unloaded = False
+        cog._again = rpsarena.NextChallengeView(cog)
+    assert (await state())["pending"] == {}
+    assert cog._expiry == {}
+    inv_msg = channel.messages[channel.last_message_id]
+    assert inv_msg.embed.title == "重启后挑战已失效"
+    assert inv_msg.view.is_finished() is True
+    assert [e["via"] for e in unload_post_inter.outbox] == ["response_defer", "edit_original"]
+    assert "天梯正在重启" in unload_post_inter.outbox[1]["content"]
+
+    # 9. cfg.pending.set failure during _on_stake closes invite and resolves thinking via edit_original.
+    await reset()
+    driver = cog.config._driver
+    real_driver_set = driver.set
+
+    async def fail_pending_set(identifier_data, value=None):
+        if "pending" in tuple(identifier_data.identifiers):
+            raise RuntimeError("disk full")
+        return await real_driver_set(identifier_data, value=value)
+
+    fail_modal = await challenge_modal(ALICE)
+    driver.set = fail_pending_set
+    fail_inter = FakeInteraction(members[ALICE])
+    fail_inter.message = None
+    fail_modal.stake._value = "10"
+    fail_modal.wait_minutes._value = None
+    raised = False
+    try:
+        await fail_modal.on_submit(fail_inter)
+    except RuntimeError as exc:
+        assert str(exc) == "disk full"
+        raised = True
+    finally:
+        driver.set = real_driver_set
+    assert raised is True
+    inv_msg = channel.messages[channel.last_message_id]
+    assert inv_msg.embed.title == "挑战发布失败"
+    assert [e["via"] for e in fail_inter.outbox] == ["response_defer", "edit_original"]
+    assert "挑战发布失败" in fail_inter.outbox[1]["content"]
+
+
 TESTS = (
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
@@ -6831,12 +7598,21 @@ TESTS = (
     test_slash_close_refusal_answers_once,
     test_slash_commands_defer_once,
     test_slash_open_defers_public_and_posts_panel,
-    test_slash_challenge_and_accept_never_defer,
+    test_slash_challenge_modal_and_accept_defer_behavior,
     test_prefix_commands_never_defer,
     test_command_pipeline,
     test_accept_command_view_store_start,
     test_coded_entry_moved_balance_returns_to_pool,
     test_coded_entry_cap_returns_to_pool,
+    test_public_invite_lifecycle_accept_and_cancel,
+    test_public_invite_lifecycle_expire_reopen_close_season_reload,
+    test_invite_accept_money_refund_and_concurrency,
+    test_accept_invite_edit_failure_does_not_strand_match,
+    test_round_repost_after_50_messages_and_failure_paths,
+    test_post_result_failure_falls_back_to_match_card,
+    test_season_settlement_delivers_codes_when_end_invites_fails,
+    test_next_challenge_button_refused_when_closed_or_reloaded,
+    test_on_stake_modal_edits_original_response_no_thinking_ghost,
 )
 
 
