@@ -232,6 +232,7 @@ class FakeResponse:
 class FakeFollowup:
     def __init__(self, outbox):
         self.outbox = outbox
+        self.sent_handles = []
 
     async def send(self, content=None, *, embed=None, view=None, ephemeral=False, **kw):
         self.outbox.append(
@@ -243,7 +244,9 @@ class FakeFollowup:
                 "ephemeral": ephemeral,
             }
         )
-        return FakeMessage(0)
+        handle = FakeMessage(0)
+        self.sent_handles.append(handle)
+        return handle
 
 
 class FakeInteraction:
@@ -374,6 +377,11 @@ async def reset(*, balances=None, **overrides):
     cog._round_views.clear()
     cog._accept_views.clear()
     cog._match_messages.clear()
+    cog._forget_revenges_all()
+    for task in list(cog._ttl_tasks.values()):
+        task.cancel()
+    cog._ttl_tasks.clear()
+    cog._ttl_followups.clear()
     cog._unloaded = False
     await asyncio.sleep(0)
     for member in members.values():
@@ -391,6 +399,7 @@ async def reset(*, balances=None, **overrides):
         "season_end": 0,
         "payouts": [],
         "codes": {},
+        "message_ttl": 60,
     }
     values.update(overrides)
     cfg = cog.config.guild(guild)
@@ -428,6 +437,7 @@ async def reset(*, balances=None, **overrides):
     rpsarena.ACCEPT_TIMEOUT = 60
     rpsarena.WAIT_UNIT = 60
     rpsarena.THROW_TIMEOUT = 20.0
+    rpsarena.REVENGE_TIMEOUT = 60.0
 
 
 def member_conf(member_id):
@@ -6643,6 +6653,277 @@ async def test_coded_entry_cap_returns_to_pool():
 
 
 
+async def wait_for_view(interaction, view_type, timeout=5.0):
+    import rpsarena
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        for entry in reversed(interaction.outbox):
+            view = entry.get("view")
+            if isinstance(view, view_type) and not view.is_finished():
+                return view
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"no {view_type.__name__}; outbox={texts(interaction)!r}")
+
+
+async def settle_simple_match(winner="accepter", stake=10):
+    """ALICE challenges, BOB accepts; the accepter wins 2:0 by default."""
+    challenge_inter = await challenge(ALICE, stake)
+    task, accept_inter = await accept_start(BOB)
+    picks = [("剪刀", "石头"), ("剪刀", "石头")]
+    if winner == "challenger":
+        picks = [("石头", "剪刀"), ("石头", "剪刀")]
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, picks)
+    await asyncio.wait_for(task, 5)
+    return challenge_inter, accept_inter
+
+
+async def test_revenge_popups_and_accept_starts_new_match():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    # BOB (the accepter) won: ALICE's popup rides the challenger interaction.
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    winner_view = await wait_for_view(accept_inter, rpsarena.ResultView)
+    assert loser_view.revenge.disabled is False
+    assert loser_view.revenge.style == discord.ButtonStyle.success
+    assert winner_view.revenge.disabled is True
+    assert winner_view.revenge.style == discord.ButtonStyle.gray
+    embed = loser_view.embed
+    assert embed.title == "对局结束"
+    status = embed.fields[0].value
+    assert f"<@{ALICE}>" in status and f"<@{BOB}>" in status
+    assert "排名" in status and "剩余" in status and "积分" in status
+
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    assert loser_view.revenge.disabled is True  # the button greys out at once
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    assert len(cog._revenges) == 1
+    offer = next(iter(cog._revenges.values()))
+    assert offer["winner_id"] == BOB and offer["stake"] == 10
+    assert "已向对方发送复仇申请" in loser_view.embed.description
+
+    winner_click = FakeInteraction(members[BOB])
+    accept_task = asyncio.create_task(press(dialog, "接受", winner_click))
+    await wait_throw_view(loser_click, ALICE)
+    await wait_throw_view(winner_click, BOB)
+    assert cog._revenges == {}
+    # The loser's popup says the revenge was accepted.
+    assert "对方已接受复仇" in loser_view.embed.description
+    # The new match runs on the two fresh interactions with the same stake.
+    assert len(await match_records()) == 1
+    record = await single_match()
+    assert record["p1"] == ALICE and record["p2"] == BOB and record["stake"] == 10
+    assert await balance(ALICE) == 980
+    assert await balance(BOB) == 998
+    await play_rounds(
+        loser_click, winner_click, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(accept_task, 5)
+    await wait_matches_empty()
+    assert await balance(ALICE) == 998
+    assert await balance(BOB) == 998
+    assert await member_conf(ALICE).wins() == 1
+    assert await member_conf(BOB).losses() == 1
+
+
+async def test_revenge_decline_notifies_loser():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    winner_click = FakeInteraction(members[BOB])
+    await press(dialog, "拒绝", winner_click)
+    assert cog._revenges == {}
+    assert "对方拒绝了您的复仇申请" in loser_view.embed.description
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 990
+    assert await balance(BOB) == 1008
+
+
+async def test_revenge_timeout_notifies_loser():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 0.2
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    await asyncio.sleep(0.5)
+    assert cog._revenges == {}
+    assert "对方未回应，复仇申请已过期" in loser_view.embed.description
+    assert (await state())["matches"] == {}
+
+
+async def test_revenge_button_needs_loser_balance():
+    import rpsarena
+
+    await reset(balances={ALICE: 25})
+    challenge_inter, accept_inter = await settle_simple_match(
+        winner="accepter", stake=20
+    )
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    winner_view = await wait_for_view(accept_inter, rpsarena.ResultView)
+    assert loser_view.revenge.disabled is True
+    assert winner_view.revenge.disabled is True
+    assert "余额不足" in loser_view.embed.footer.text
+
+
+async def test_revenge_accept_refused_when_either_is_busy():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    # BOB enters a normal match while the offer is pending.
+    other = await challenge(CAROL)
+    pending = (await state())["pending"]
+    token = next(
+        key for key, record in pending.items() if record["challenger_id"] == CAROL
+    )
+    other_task, other_accept = await accept_start(BOB, token)
+    await wait_throw_view(other_accept, BOB)
+    winner_click = FakeInteraction(members[BOB])
+    await press(dialog, "接受", winner_click)
+    assert any("复仇已取消" in text for text in texts(winner_click))
+    assert cog._revenges == {}
+    assert "复仇申请失效" in loser_view.embed.description
+    assert await balance(ALICE) == 990  # the cancelled revenge took no stake
+    # Play the ordinary match out so its task settles cleanly.
+    await play_rounds(
+        other, other_accept, CAROL, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
+    )
+    await asyncio.wait_for(other_task, 5)
+
+
+async def test_match_and_pending_caps_refuse():
+    import rpsarena
+
+    await reset()
+    stuffed = {}
+    for index in range(rpsarena.MAX_CONCURRENT_MATCHES):
+        token = f"m{index}"
+        stuffed[token] = {
+            "p1": 100000 + 2 * index,
+            "p2": 100001 + 2 * index,
+            "stake": 5,
+            "token": token,
+            "before": [0, 0],
+            "charged": [False, False],
+            "taking": [False, False],
+        }
+    await cog.config.guild(guild).matches.set(stuffed)
+    inter = await challenge(ALICE)
+    assert any("对局数已达上限" in text for text in texts(inter))
+    # The accept path is capped too: the check fires before the challenge is read.
+    await cog.config.guild(guild).pending.set(
+        {"free": {"challenger_id": CAROL, "stake": 5, "wait": 60, "at": time.time()}}
+    )
+    task, accept_inter = await accept_start(BOB, "free")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2
+    while loop.time() < deadline:
+        if any("对局数已达上限" in text for text in texts(accept_inter)):
+            break
+        await asyncio.sleep(0.01)
+    assert any("对局数已达上限" in text for text in texts(accept_inter))
+    await asyncio.wait_for(task, 5)
+
+    await reset()
+    pending = {
+        f"p{index}": {
+            "challenger_id": 200000 + index,
+            "stake": 5,
+            "wait": 60,
+            "at": time.time(),
+        }
+        for index in range(rpsarena.PENDING_CAP)
+    }
+    await cog.config.guild(guild).pending.set(pending)
+    inter = await challenge(ALICE)
+    assert any("挑战已达上限" in text for text in texts(inter))
+
+
+async def test_ttl_deletes_cards_and_ephemerals_but_not_panel():
+    import rpsarena
+
+    await reset()
+    await cog.config.guild(guild).message_ttl.set(1)
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    message = await live_match_message()
+    # While the match is live the card survives past the TTL: the timer re-arms.
+    await asyncio.sleep(1.15)
+    assert message.deleted is False
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
+    )
+    await asyncio.wait_for(task, 5)
+    await asyncio.sleep(1.3)
+    assert message.deleted is True
+    assert panel_message.deleted is False
+    # The ephemeral prompts and the result popups are gone too.
+    assert any(handle.deleted for handle in accept_inter.followup.sent_handles)
+    assert any(handle.deleted for handle in challenge_inter.followup.sent_handles)
+
+
+async def test_ttl_zero_keeps_everything():
+    await reset()
+    await cog.config.guild(guild).message_ttl.set(0)
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await wait_throw_view(accept_inter, BOB)
+    message = await live_match_message()
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
+    )
+    await asyncio.wait_for(task, 5)
+    await asyncio.sleep(1.3)
+    assert message.deleted is False
+    assert not any(handle.deleted for handle in accept_inter.followup.sent_handles)
+    assert panel_message.deleted is False
+
+
+async def test_ttl_command_sets_and_reports():
+    cmd = bot.get_command("猜拳天梯管理").get_command("消息清除")
+    assert cmd is not None
+    await reset()
+    ctx = prefix_ctx(ALICE)
+    await cmd.callback(cog, ctx)
+    assert "60 秒后自动清除" in ctx.sent[-1].content
+    ctx = prefix_ctx(ALICE)
+    await cmd.callback(cog, ctx, 30)
+    assert await cog.config.guild(guild).message_ttl() == 30
+    assert "30 秒后自动清除" in ctx.sent[-1].content
+    ctx = prefix_ctx(ALICE)
+    await cmd.callback(cog, ctx, 0)
+    assert await cog.config.guild(guild).message_ttl() == 0
+    assert "已关闭" in ctx.sent[-1].content
+    ctx = prefix_ctx(ALICE)
+    try:
+        await cmd.callback(cog, ctx, 9999)
+        raise AssertionError("out-of-range seconds were accepted")
+    except commands.UserFeedbackCheckFailure:
+        pass
+    assert await cog.config.guild(guild).message_ttl() == 0
+
+
 TESTS = (
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
@@ -6837,6 +7118,15 @@ TESTS = (
     test_accept_command_view_store_start,
     test_coded_entry_moved_balance_returns_to_pool,
     test_coded_entry_cap_returns_to_pool,
+    test_revenge_popups_and_accept_starts_new_match,
+    test_revenge_decline_notifies_loser,
+    test_revenge_timeout_notifies_loser,
+    test_revenge_button_needs_loser_balance,
+    test_revenge_accept_refused_when_either_is_busy,
+    test_match_and_pending_caps_refuse,
+    test_ttl_deletes_cards_and_ephemerals_but_not_panel,
+    test_ttl_zero_keeps_everything,
+    test_ttl_command_sets_and_reports,
 )
 
 
