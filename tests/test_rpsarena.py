@@ -3085,7 +3085,9 @@ async def test_public_match_message_updates_per_round():
     task, accept_inter = await accept_start(BOB)
     await wait_throw_view(accept_inter, BOB)
     assert len(channel.sent) == 1
-    posted = channel.sent[0]["embed"]
+    assert channel.sent[0]["embed"].title == "猜拳挑战"
+    message = await live_match_message()
+    posted = message.embed
     assert posted.title == "对阵"
     assert [(field.name, field.value) for field in posted.fields] == [
         ("挑战方", f"<@{ALICE}>"),
@@ -3093,24 +3095,23 @@ async def test_public_match_message_updates_per_round():
         ("押注", "10 credits"),
     ]
     assert posted.description == "第 1 局进行中"
-    message = await live_match_message()
-    assert message.edits == 0
+    assert message.edits == 1
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
     await wait_description(
         message, f"第 1 局：<@{ALICE}> 胜，比分 1:0。第 2 局进行中。"
     )
-    assert message.edits == 1
+    assert message.edits == 2
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "石头")])
     await wait_description(message, "第 2 局平局，重新开始。")
-    assert message.edits == 2
+    assert message.edits == 3
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")])
     await wait_description(
         message, f"第 2 局：<@{BOB}> 胜，比分 1:1。第 3 局进行中。"
     )
-    assert message.edits == 3
+    assert message.edits == 4
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
     await asyncio.wait_for(task, 5)
@@ -3119,7 +3120,7 @@ async def test_public_match_message_updates_per_round():
         f"<@{ALICE}> 以 2:1 战胜 <@{BOB}>，赢得 18 credits，2 进入奖池"
     )
     assert f"<@{ALICE}> +16 分，<@{BOB}> 0 分" in final
-    assert message.edits == 4
+    assert message.edits == 5
     assert len(channel.sent) == 1
 
     public = [posted.title, posted.description or ""]
@@ -3465,7 +3466,9 @@ async def test_unload_during_defer_posts_no_match_message():
         await asyncio.wait_for(task, 5)
     finally:
         accept_inter.response.defer = real_defer
-    assert channel.sent == []
+    assert [post["embed"].title for post in channel.sent] == ["猜拳挑战"]
+    assert not any(m.embed.title == "对阵" and "进行中" in m.embed.description
+                   for m in channel.messages.values() if m.embed)
     assert not any(
         isinstance(entry.get("view"), rpsarena.ThrowView)
         for entry in accept_inter.outbox + press_inter.outbox
@@ -3507,7 +3510,7 @@ async def test_unload_before_throw_prompts_stops_match():
     finally:
         cog._remember_message = real_remember
     assert len(channel.sent) == 1
-    assert channel.sent[0]["embed"].title == "对阵"
+    assert channel.sent[0]["embed"].title == "猜拳挑战"
     public = next(message for message in channel.messages.values() if message.id != MESSAGE_ID)
     assert public.embed.description == "对局因重启取消，押注已退回。"
     assert not any(
@@ -3704,6 +3707,10 @@ async def test_failed_message_id_write_still_edits_final_text():
     await reset()
     challenge_inter = await challenge(ALICE)
     token = next(iter((await state())["pending"]))
+    # Simulate a challenge without a public invitation, so the match needs a new post.
+    pending = (await state())["pending"]
+    channel.messages.pop(pending[token].pop("message_id"))
+    await cog.config.guild(guild).pending.set(pending)
     press_inter = await press_accept(BOB)
     select = accept_view(press_inter).children[0]
     select._values = [token]
@@ -4081,20 +4088,22 @@ async def test_post_after_reload_gets_restart_text():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
 
-    async def send_after_reload(*args, **kwargs):
+    async def edit_after_reload(*args, **kwargs):
+        invitation.edit = real_edit
         cog.cog_unload()
         fresh = rpsarena.RPSArena(bot)
         await fresh._recover_guild(guild)
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_reload
+    invitation.edit = edit_after_reload
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     public = [m for m in channel.messages.values() if m.id != MESSAGE_ID]
     assert len(public) == 1
     assert public[0].embed.description == "对局因重启取消，押注已退回。"
@@ -4121,18 +4130,20 @@ async def test_post_after_close_gets_cancel_text():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
 
-    async def send_after_close(*args, **kwargs):
+    async def edit_after_close(*args, **kwargs):
+        invitation.edit = real_edit
         await cog._close(type("Ctx", (), {"guild": guild})())
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_close
+    invitation.edit = edit_after_close
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     public = [m for m in channel.messages.values() if m.id != MESSAGE_ID]
     assert len(public) == 1
     assert public[0].embed.description == "对局因关闭天梯取消，押注已退回。"
@@ -4291,10 +4302,12 @@ async def test_close_during_post_with_failed_refund_keeps_record():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
     real_deposit = bank.deposit_credits
 
-    async def send_after_failed_close(*args, **kwargs):
+    async def edit_after_failed_close(*args, **kwargs):
+        invitation.edit = real_edit
         async def deposit(member, amount):
             if member.id == BOB:
                 raise RuntimeError("storage down")
@@ -4308,14 +4321,14 @@ async def test_close_during_post_with_failed_refund_keeps_record():
                 pass
         finally:
             bank.deposit_credits = real_deposit
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_failed_close
+    invitation.edit = edit_after_failed_close
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     public = [m for m in channel.messages.values() if m.id != MESSAGE_ID]
     assert len(public) == 1
     assert "押注已退回" not in public[0].embed.description
@@ -4479,10 +4492,12 @@ async def test_late_post_exit_stops_unsent_views():
     select._values = [token]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = None
-    real_send = channel.send
+    invitation = channel.messages[(await state())["pending"][token]["message_id"]]
+    real_edit = invitation.edit
     real_deposit = bank.deposit_credits
 
-    async def send_after_failed_close(*args, **kwargs):
+    async def edit_after_failed_close(*args, **kwargs):
+        invitation.edit = real_edit
         async def deposit(member, amount):
             if member.id == BOB:
                 raise RuntimeError("storage down")
@@ -4496,14 +4511,14 @@ async def test_late_post_exit_stops_unsent_views():
                 pass
         finally:
             bank.deposit_credits = real_deposit
-        return await real_send(*args, **kwargs)
+        return await real_edit(*args, **kwargs)
 
-    channel.send = send_after_failed_close
+    invitation.edit = edit_after_failed_close
     try:
         task = asyncio.create_task(select.callback(accept_inter))
         await asyncio.wait_for(task, 5)
     finally:
-        channel.send = real_send
+        invitation.edit = real_edit
     assert cog._round_views == set()
 
 
