@@ -619,24 +619,72 @@ class RPSArena(commands.Cog):
 
     async def _remember_message(
         self, guild: discord.Guild, match: dict, message_id: int
-    ) -> None:
-        match["message_id"] = int(message_id)
+    ) -> bool:
         try:
             async with self._lock(guild):
                 cfg = self.config.guild(guild)
                 matches = dict(await cfg.matches() or {})
                 record = matches.get(match.get("token"))
-                if record is None:
-                    return
+                if self._unloaded or not record or record.get("cancelled") or record.get("winner"):
+                    return False
                 matches[match["token"]] = {**record, "message_id": int(message_id)}
                 await cfg.matches.set(matches)
+                match["message_id"] = int(message_id)
+                return True
         except Exception:
             log.exception(
                 "rpsarena: could not record the match message id in guild %s", guild.id
             )
+            return False
+
+    async def _update_round(self, guild: discord.Guild, match: dict, text: str) -> None:
+        """Move a buried match to the end of the channel between throws."""
+        token = match["token"]
+        previous = self._match_messages.get(token)
+        if previous is None or (previous.channel.last_message_id or 0) <= previous.id:
+            await self._edit_match_message(guild, match, text, show_actions=False)
+            return
+
+        currency = await bank.get_currency_name(guild)
+        try:
+            latest = await previous.channel.send(embed=self._match_embed(match, currency, text))
+        except discord.HTTPException:
+            log.exception("rpsarena: could not repost the round in guild %s", guild.id)
+            await self._edit_match_message(guild, match, text, show_actions=False)
+            return
+
+        # A close or reload may have settled this match during the send. Retire
+        # the old card only once recovery can find its replacement.
+        saved = await self._remember_message(guild, match, latest.id)
+        if saved:
+            self._match_messages[token] = latest
+        obsolete = previous if saved else latest
+        try:
+            await obsolete.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            log.exception("rpsarena: could not remove old round message %s", obsolete.id)
+        if not saved and await self._match_live(guild, match):
+            await self._edit_match_message(guild, match, text, show_actions=False)
+
+    async def _post_result(self, guild: discord.Guild, data: dict, text: str) -> bool:
+        """Announce a live result once. Recovery only updates the original card."""
+        channel = self._panel_channel(guild, data)
+        if channel is None or not data.get("message_id"):
+            return False
+        try:
+            await channel.send(
+                embed=discord.Embed(title="本场赛果", description=text, color=discord.Color.gold()),
+                view=NextChallengeView(self, _lobby_link(guild.id, data)),
+            )
+        except (discord.HTTPException, RuntimeError):
+            log.exception("rpsarena: could not announce the result in guild %s", guild.id)
+            return False
+        return True
 
     async def _edit_match_message(
-        self, guild: discord.Guild, record: dict, text: str, *, finished: bool = True
+        self, guild: discord.Guild, record: dict, text: str, *, show_actions: bool = True
     ) -> None:
         try:
             # The live handle is used first: the stored id is only a recovery aid, and a
@@ -652,7 +700,7 @@ class RPSArena(commands.Cog):
                 message = await channel.fetch_message(message_id)
             currency = await bank.get_currency_name(guild)
             view = None
-            if finished:
+            if show_actions:
                 data = await self.config.guild(guild).all()
                 if data.get("message_id"):
                     view = NextChallengeView(self, _lobby_link(guild.id, data))
@@ -890,11 +938,12 @@ class RPSArena(commands.Cog):
                 await cfg.matches.set(matches)
             else:
                 failed = True
-        await self._refresh(guild)
-        await self._edit_match_message(
-            guild, recorded, "退还押注时找不到玩家，请联系管理员。" if failed else result
-        )
+        text = "退还押注时找不到玩家，请联系管理员。" if failed else result
+        summary = f"<@{recorded['p1']}> vs <@{recorded['p2']}> · {text}"
+        announced = await self._post_result(guild, data, summary)
+        await self._edit_match_message(guild, recorded, text, show_actions=not announced)
         self._match_messages.pop(token, None)
+        await self._refresh(guild)
 
     async def _settle_match(
         self, guild: discord.Guild, match: dict, winner_id: int, stake: int, result: str
@@ -932,10 +981,8 @@ class RPSArena(commands.Cog):
             delta = max(1, round(K_FACTOR * (1 - expected)))
             loser_new = max(0, loser_rating - delta)
             currency = await bank.get_currency_name(guild)
-            final = result + (
-                f"，赢得 {prize} {currency}，{fee} 进入奖池。"
-                f" <@{winner_id}> +{delta} 分，<@{loser_id}> {loser_new - loser_rating} 分"
-            )
+            ratings = f"<@{winner_id}> +{delta} 分，<@{loser_id}> {loser_new - loser_rating} 分"
+            final = f"{result}，赢得 {prize} {currency}，{fee} 进入奖池。 {ratings}"
             verdict = {
                 **live,
                 "winner": winner_id,
@@ -978,13 +1025,19 @@ class RPSArena(commands.Cog):
                     await cfg.matches.set(matches)
                 matches.pop(token, None)
                 await cfg.matches.set(matches)
-        await self._refresh(guild)
+        reward = f"胜者获得 {prize} {currency}"
+        if failed:
+            reward = f"奖励 {prize} {currency} 发放失败，待核对"
+        summary = f"{result}\n{reward} · {fee} 进入奖池\n{ratings}"
+        announced = await self._post_result(guild, data, summary)
         await self._edit_match_message(
             guild,
             verdict,
             final + " 奖励发放失败，将在下次启动时补发。" if failed else final,
+            show_actions=not announced,
         )
         self._match_messages.pop(token, None)
+        await self._refresh(guild)
 
     async def _expire(self, guild: discord.Guild, token: str, wait: int) -> None:
         guild_id = guild.id
@@ -1635,7 +1688,11 @@ class RPSArena(commands.Cog):
                     return
                 if picks:
                     winner_id = next(iter(picks))
-                    result = f"<@{winner_id}> 的对手超时"
+                    opponent_id = p2 if winner_id == p1 else p1
+                    result = (
+                        f"<@{winner_id}> 的对手超时，判胜"
+                        f"（当时比分 {scores[winner_id]}:{scores[opponent_id]}）"
+                    )
                 else:
                     result = "双方超时，押注已退还。"
                 break
@@ -1648,8 +1705,8 @@ class RPSArena(commands.Cog):
                 if self._unloaded:
                     self._stop_views(views)
                     return
-                await self._edit_match_message(
-                    guild, match, f"第 {round_no} 局平局，重新开始。", finished=False
+                await self._update_round(
+                    guild, match, f"第 {round_no} 局平局，重新出拳。比分 {scores[p1]}:{scores[p2]}。"
                 )
                 round_ = ThrowRound((p1, p2))
                 views = [
@@ -1692,12 +1749,11 @@ class RPSArena(commands.Cog):
                 self._stop_views(views)
                 return
             round_no += 1
-            await self._edit_match_message(
+            await self._update_round(
                 guild,
                 match,
                 f"第 {round_no - 1} 局：<@{round_winner}> 胜，比分 "
                 f"{scores[p1]}:{scores[p2]}。第 {round_no} 局进行中。",
-                finished=False,
             )
             round_ = ThrowRound((p1, p2))
             views = [
@@ -2110,7 +2166,7 @@ class RPSArena(commands.Cog):
                     text = self._decided_text(record)
                 else:
                     text = "对局因关闭天梯取消，押注已退回。"
-                await self._edit_match_message(guild, record, text, finished=False)
+                await self._edit_match_message(guild, record, text, show_actions=False)
             if not failed:
                 await self._delete_panel(guild)
                 await cfg.pending.set({})

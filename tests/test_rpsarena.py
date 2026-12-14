@@ -153,12 +153,17 @@ class FakeChannel:
     def permissions_for(self, member):
         return member.guild_permissions
 
+    @property
+    def last_message_id(self):
+        return next(reversed(self.messages), None)
+
     async def fetch_message(self, message_id):
         return self.messages[message_id]
 
     async def send(self, content=None, *, embed=None, view=None, **kw):
         FakeChannel.next_message_id += 1
         message = FakeMessage(FakeChannel.next_message_id)
+        message.channel = self
         message.content = content
         message.embed = embed
         message.view = view
@@ -761,7 +766,7 @@ async def test_tie_does_not_count_and_match_continues():
     data = await state()
     assert data["matches"] != {}
     message = await live_match_message()
-    await wait_description(message, "第 1 局平局，重新开始。")
+    await wait_description(message, "第 1 局平局，重新出拳。比分 0:0。")
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 990
     assert await member_conf(ALICE).rating() == 0
@@ -2907,12 +2912,18 @@ async def test_two_matches_run_and_settle_independently():
     records = await match_records()
     assert len(records) == 2
     assert panel_message.embed.description == panel_description(running=2)
-    message_a = match_message(next(r for r in records.values() if r["p1"] == ALICE))
-    message_b = match_message(next(r for r in records.values() if r["p1"] == CAROL))
+
+    async def current_cards():
+        # Each game's update can push the other card up in the shared channel.
+        await wait_throw_view(accept_a, BOB)
+        await wait_throw_view(accept_b, DAVE)
+        active = {r["p1"]: match_message(r) for r in (await match_records()).values()}
+        return active[ALICE], active[CAROL]
 
     # Both matches play their three rounds inside the same round windows.
     await play_rounds(challenge_a, accept_a, ALICE, BOB, [("石头", "剪刀")])
     await play_rounds(challenge_b, accept_b, CAROL, DAVE, [("石头", "剪刀")])
+    message_a, message_b = await current_cards()
     await wait_description(
         message_a, f"第 1 局：<@{ALICE}> 胜，比分 1:0。第 2 局进行中。"
     )
@@ -2922,6 +2933,7 @@ async def test_two_matches_run_and_settle_independently():
 
     await play_rounds(challenge_a, accept_a, ALICE, BOB, [("剪刀", "石头")])
     await play_rounds(challenge_b, accept_b, CAROL, DAVE, [("剪刀", "石头")])
+    message_a, message_b = await current_cards()
     await wait_description(
         message_a, f"第 2 局：<@{BOB}> 胜，比分 1:1。第 3 局进行中。"
     )
@@ -3104,7 +3116,7 @@ async def test_public_match_message_updates_per_round():
     assert message.edits == 2
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "石头")])
-    await wait_description(message, "第 2 局平局，重新开始。")
+    await wait_description(message, "第 2 局平局，重新出拳。比分 1:0。")
     assert message.edits == 3
 
     await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")])
@@ -3121,9 +3133,14 @@ async def test_public_match_message_updates_per_round():
     )
     assert f"<@{ALICE}> +16 分，<@{BOB}> 0 分" in final
     assert message.edits == 5
-    assert len(channel.sent) == 1
+    assert len(channel.sent) == 2
+    result = channel.sent[-1]["embed"]
+    assert result.title == "本场赛果"
+    assert f"<@{ALICE}> 以 2:1 战胜 <@{BOB}>" in result.description
+    assert "胜者获得 18 credits" in result.description
+    assert f"<@{ALICE}> +16 分，<@{BOB}> 0 分" in result.description
 
-    public = [posted.title, posted.description or ""]
+    public = [posted.title, posted.description or "", result.description]
     public += [f"{field.name} {field.value}" for field in posted.fields]
     public += [embed.description or "" for embed in message.history if embed is not None]
     public += [panel_message.embed.description or ""]
