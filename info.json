@@ -3,9 +3,9 @@
         "Apercus"
     ],
     "name": "rpsarena",
-    "install_msg": "感谢安装猜拳天梯！加载后用 `[p]rpsarena open` 在目标频道发布面板，用 `[p]bankset creditsname` 设置货币名称。完整说明见 https://github.com/apercus-ai/rpsarena",
-    "short": "猜拳天梯",
-    "description": "Red-DiscordBot 的石头剪刀布天梯排位插件：押注走 bank，三局两胜，可多局同时进行，公屏战况不公开出拳，每天北京时间 00:00 按排名结算奖池。",
+    "install_msg": "感谢安装猜拳与断桥！加载后用 `[p]猜拳天梯管理 开启` 在目标频道发布面板，用 `[p]bankset creditsname` 设置货币名称。完整说明见 https://github.com/apercus-ai/rpsarena",
+    "short": "猜拳与断桥",
+    "description": "Red-DiscordBot 的猜拳天梯与多人断桥插件：猜拳押注走 bank，三局两胜，可多局同时进行；断桥 3 到 8 人一桌，每人 20 桃贝门票，私密选桥、同桥坍塌；公屏在揭晓前不公开出拳和选桥；每天北京时间 00:00 按排名结算奖池。",
     "hidden": false,
     "install_type": "repo",
     "requirements": [],

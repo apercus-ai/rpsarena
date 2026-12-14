@@ -40,6 +40,30 @@ BEIJING_OFFSET = 8 * 3600
 
 BEATS = {"石头": "剪刀", "剪刀": "布", "布": "石头"}
 
+BRIDGE_TICKET = 20
+BRIDGE_WAIT_MIN = 1
+BRIDGE_WAIT_MAX = 5
+BRIDGE_WAIT_DEFAULT = 2
+BRIDGE_ROUND_TIMEOUT = 30.0
+BRIDGE_MIN_PLAYERS = 3
+BRIDGE_MAX_PLAYERS = 8
+BRIDGE_ROUNDS = {3: 3, 4: 3, 5: 4, 6: 4, 7: 5, 8: 5}
+BRIDGE_VALUES = {
+    4: (1, 2, 3, 4),
+    5: (1, 2, 3, 4, 5),
+    6: (1, 2, 3, 4, 5, 4),
+    7: (1, 2, 3, 4, 5, 4, 3),
+    8: (1, 2, 3, 4, 5, 4, 3, 2),
+}
+BRIDGE_SPLITS = {
+    3: (60, 40),
+    4: (70, 30),
+    5: (55, 30, 15),
+    6: (55, 30, 15),
+    7: (55, 30, 15),
+    8: (55, 30, 15),
+}
+
 
 def _decide(a: str, b: str) -> str:
     if a == b:
@@ -72,6 +96,15 @@ def _next_boundary(now: Optional[float] = None) -> int:
     return (_beijing_day(now) + 1) * DAY - BEIJING_OFFSET
 
 
+def _games_played(data: dict, season: int) -> int:
+    """A neutral game count, or wins+losses for an old record of this season."""
+    if int(data.get("season") or 0) != season:
+        return 0
+    return int(data.get("games") or 0) or (
+        int(data.get("wins") or 0) + int(data.get("losses") or 0)
+    )
+
+
 def _standings(members: dict, season: int):
     rows = [
         (
@@ -79,17 +112,22 @@ def _standings(members: dict, season: int):
             int(data.get("rating") or 0),
             int(data.get("wins") or 0),
             int(data.get("losses") or 0),
+            _games_played(data, season),
         )
         for member_id, data in members.items()
-        if int(data.get("season") or 0) == season
-        and int(data.get("wins") or 0) + int(data.get("losses") or 0) > 0
+        if _games_played(data, season) > 0
     ]
-    rows.sort(key=lambda row: (-row[1], -row[2], row[3], row[0]))
+    rows.sort(key=lambda row: (-row[1], row[4], -row[2], row[3], row[0]))
     return rows
 
 
-def _rank_line(position: int, member_id: int, rating: int, wins: int, losses: int) -> str:
-    return f"{position}. <@{member_id}> — {rating} 分 {_tier(rating)}（{wins} 胜 {losses} 负）"
+def _rank_line(
+    position: int, member_id: int, rating: int, wins: int, losses: int, games: int
+) -> str:
+    return (
+        f"{position}. <@{member_id}> — {rating} 分 {_tier(rating)}"
+        f"（{games} 局 {wins} 胜 {losses} 负）"
+    )
 
 
 def _bank_member(guild: discord.Guild, user_id: int):
@@ -100,11 +138,44 @@ def _bank_member(guild: discord.Guild, user_id: int):
     )
 
 
-def _player_busy(matches: dict, player_id: int) -> bool:
-    return any(
+def _player_busy(data: dict, player_id: int) -> bool:
+    if any(
         player_id in (int(record.get("p1") or 0), int(record.get("p2") or 0))
-        for record in matches.values()
+        for record in (data.get("matches") or {}).values()
+    ):
+        return True
+    return any(
+        player_id in (int(other or 0) for other in (table.get("players") or []))
+        for table in (data.get("bridge_tables") or {}).values()
     )
+
+
+def _bridge_busy(data: dict, player_id: int) -> bool:
+    """A bridge seat is mutually exclusive with an RPS match, an RPS pending
+    challenge and another bridge seat."""
+    if _player_busy(data, player_id):
+        return True
+    return any(
+        int(record.get("challenger_id") or 0) == player_id
+        for record in (data.get("pending") or {}).values()
+    )
+
+
+def _bridge_seats_paid(record: dict) -> bool:
+    """Every seated player must have a proven charge and no in-flight intent.
+    A seat without that proof can never join the pot or receive a payout."""
+    players = record.get("players") or []
+    charged = record.get("charged") or []
+    taking = record.get("taking") or []
+    refunding = record.get("refunding") or []
+    for index in range(len(players)):
+        if index >= len(charged) or not bool(charged[index]):
+            return False
+        if index < len(taking) and bool(taking[index]):
+            return False
+        if index < len(refunding) and bool(refunding[index]):
+            return False
+    return True
 
 
 class ThrowRound:
@@ -244,21 +315,73 @@ class ArenaView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="挑战", style=discord.ButtonStyle.green, custom_id="rpsarena_challenge")
-    async def challenge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.cog._on_challenge(interaction)
-
-    @discord.ui.button(label="应战", style=discord.ButtonStyle.blurple, custom_id="rpsarena_accept")
-    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.cog._on_accept(interaction)
-
-    @discord.ui.button(label="领取", style=discord.ButtonStyle.green, custom_id="rpsarena_claim")
-    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.cog._on_claim(interaction)
+    @discord.ui.button(label="选择游戏", style=discord.ButtonStyle.green, custom_id="rpsarena_menu")
+    async def menu(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._on_menu(interaction)
 
     @discord.ui.button(label="排行榜", style=discord.ButtonStyle.gray, custom_id="rpsarena_leaderboard")
     async def leaderboard(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._on_leaderboard(interaction)
+
+    @discord.ui.button(label="每日领取", style=discord.ButtonStyle.green, custom_id="rpsarena_claim")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._on_claim(interaction)
+
+
+class GameMenuView(discord.ui.View):
+    """The ephemeral game menu under 选择游戏. It binds the panel it was opened
+    from, so a menu left open after the panel moved cannot start anything."""
+
+    def __init__(self, cog: "RPSArena", panel_id: int) -> None:
+        super().__init__(timeout=ACCEPT_TIMEOUT)
+        self.cog = cog
+        self.panel_id = int(panel_id)
+
+    @discord.ui.select(
+        placeholder="选择要进行的操作",
+        options=[
+            discord.SelectOption(label="猜拳挑战", value="rps_challenge"),
+            discord.SelectOption(label="猜拳应战", value="rps_accept"),
+            discord.SelectOption(label="断桥开桌", value="bridge_open"),
+            discord.SelectOption(label="断桥加入", value="bridge_join"),
+            discord.SelectOption(label="断桥离桌", value="bridge_leave"),
+            discord.SelectOption(label="断桥开始", value="bridge_start"),
+            discord.SelectOption(label="断桥取消", value="bridge_cancel"),
+        ],
+    )
+    async def choose(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self.cog._reply(interaction, "只能在服务器中使用。")
+            return
+        async with self.cog._lock(guild):
+            data = await self.cog.config.guild(guild).all()
+            if int(data.get("message_id") or 0) != self.panel_id:
+                await self.cog._reply(
+                    interaction,
+                    "天梯尚未开启。"
+                    if not int(data.get("message_id") or 0)
+                    else "这个面板已失效，请到最新的天梯面板操作。",
+                )
+                return
+        value = select.values[0]
+        if value == "rps_challenge":
+            await self.cog._on_challenge(interaction, command=True)
+            return
+        if value == "rps_accept":
+            await self.cog._on_accept(interaction, command=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        if value == "bridge_open":
+            await self.cog._bridge_open(interaction, command=True)
+        elif value == "bridge_join":
+            await self.cog._bridge_join(interaction)
+        elif value == "bridge_leave":
+            await self.cog._bridge_leave(interaction)
+        elif value == "bridge_start":
+            await self.cog._bridge_start(interaction)
+        elif value == "bridge_cancel":
+            await self.cog._bridge_cancel(interaction)
 
 
 class RPSArena(commands.Cog):
@@ -279,8 +402,11 @@ class RPSArena(commands.Cog):
             season_end=0,
             payouts=[],
             codes={},
+            bridge_tables={},
         )
-        self.config.register_member(rating=START_RATING, wins=0, losses=0, season=0, claim_day=0)
+        self.config.register_member(
+            rating=START_RATING, wins=0, losses=0, season=0, claim_day=0, games=0
+        )
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
         # Red re-executes the module on reload, so the locks live on the bot object.
@@ -296,6 +422,14 @@ class RPSArena(commands.Cog):
         self._temp_views = set()
         # The live message of each match, so an edit never depends on the stored id.
         self._match_messages: Dict[str, discord.Message] = {}
+        # Bridge tables live in memory while a table exists: the expiry/play task,
+        # each seated player's interaction handle, the current secret round and the
+        # live table card. Nothing here is ever persisted except the card id.
+        self._bridge_tasks: Dict[str, asyncio.Task] = {}
+        self._bridge_interactions: Dict[str, Dict[int, discord.Interaction]] = {}
+        self._bridge_rounds: Dict[str, ThrowRound] = {}
+        self._bridge_messages: Dict[str, discord.Message] = {}
+        self._bridge_card_views: Dict[str, discord.ui.View] = {}
         self._delivering = False
         self._unloaded = False
 
@@ -327,7 +461,12 @@ class RPSArena(commands.Cog):
                     await self.config.guild_from_id(guild_id).pending.set({})
                     self._forget_challenges(guild_id)
             if guild is None:
-                if data.get("matches") or stale:
+                if (
+                    data.get("matches")
+                    or stale
+                    or data.get("bridge_tables")
+                    or int(data.get("message_id") or 0)
+                ):
                     waiting.append((guild_id, data))
                 continue
             if stale:
@@ -335,6 +474,11 @@ class RPSArena(commands.Cog):
                 await self._refresh(guild)
             if data.get("matches"):
                 await self._recover_guild(guild)
+            if data.get("bridge_tables"):
+                await self._bridge_recover_guild(guild)
+            # One refresh pass per load moves an existing panel to the current
+            # button layout; the recovery above may already have edited it.
+            await self._refresh(guild)
         if waiting:
             # Cogs load before the gateway is connected, so guilds may not be cached yet.
             self._recovery_task = asyncio.create_task(self._recover_when_ready(waiting))
@@ -352,6 +496,9 @@ class RPSArena(commands.Cog):
                     await self._refresh(guild)
                 if data.get("matches"):
                     await self._recover_guild(guild)
+                if data.get("bridge_tables"):
+                    await self._bridge_recover_guild(guild)
+                await self._refresh(guild)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -392,6 +539,18 @@ class RPSArena(commands.Cog):
         for task in list(self._expiry.values()):
             task.cancel()
         self._expiry.clear()
+        for task in list(self._bridge_tasks.values()):
+            task.cancel()
+        self._bridge_tasks.clear()
+        for round_ in list(self._bridge_rounds.values()):
+            for event in round_.events.values():
+                event.set()
+        self._bridge_rounds.clear()
+        self._bridge_interactions.clear()
+        self._bridge_messages.clear()
+        for view in list(self._bridge_card_views.values()):
+            view.stop()
+        self._bridge_card_views.clear()
         if self._recovery_task is not None:
             self._recovery_task.cancel()
         if self._season_task is not None:
@@ -754,44 +913,61 @@ class RPSArena(commands.Cog):
             )
 
     async def _refund_charged(
-        self, guild: discord.Guild, match: dict, taken: Optional[List[bool]] = None
+        self,
+        guild: discord.Guild,
+        match: dict,
+        taken: Optional[List[bool]] = None,
+        *,
+        store: str = "matches",
+        only: Optional[List[int]] = None,
     ) -> bool:
-        """Refund each player whose stake is proven taken, clearing the flags afterwards.
+        """Refund the selected players whose stake is proven taken, clearing their flags.
         A charged flag proves the stake was taken; only a lone taking flag relies on the
-        balance. The caller holds the guild lock. Returns False while a refund fails."""
+        balance. Non-selected seats keep their flags. The caller holds the guild lock.
+        Returns False while a refund fails."""
         cfg = self.config.guild(guild)
+        table = getattr(cfg, store)
         token = match.get("token")
-        record = dict(await cfg.matches() or {}).get(token) or match
+        record = dict(await table() or {}).get(token) or match
         stake = int(record.get("stake") or 0)
-        charged = [bool(flag) for flag in (record.get("charged") or [])][:2]
-        charged += [False] * (2 - len(charged))
-        taking = [bool(flag) for flag in (record.get("taking") or [])][:2]
-        taking += [False] * (2 - len(taking))
+        players = [int(player_id or 0) for player_id in (record.get("players") or [])]
+        if not players:
+            players = [int(record.get("p1") or 0), int(record.get("p2") or 0)]
+        count = len(players)
+        selected = (
+            range(count)
+            if only is None
+            else [index for index in only if 0 <= index < count]
+        )
+        charged = [bool(flag) for flag in (record.get("charged") or [])][:count]
+        charged += [False] * (count - len(charged))
+        taking = [bool(flag) for flag in (record.get("taking") or [])][:count]
+        taking += [False] * (count - len(taking))
         if taken is not None:
             # The caller saw these withdrawals return, so their outcome write may be lost.
-            for index in range(2):
-                if bool(taken[index]):
+            for index in selected:
+                if index < len(taken) and bool(taken[index]):
                     charged[index] = True
                     taking[index] = False
-        refunding = [bool(flag) for flag in (record.get("refunding") or [])][:2]
-        refunding += [False] * (2 - len(refunding))
+        refunding = [bool(flag) for flag in (record.get("refunding") or [])][:count]
+        refunding += [False] * (count - len(refunding))
         before = record.get("before") or []
         settled = True
 
         async def save() -> None:
-            matches = dict(await cfg.matches() or {})
-            if token not in matches:
+            records = dict(await table() or {})
+            if token not in records:
                 return
-            matches[token] = {
+            records[token] = {
                 **record,
                 "charged": charged,
                 "taking": taking,
                 "refunding": refunding,
             }
-            await cfg.matches.set(matches)
+            await table.set(records)
 
-        for index, key in enumerate(("p1", "p2")):
-            player_id = int(record.get(key) or 0)
+        for index in selected:
+            player_id = players[index]
             if not player_id or not (charged[index] or taking[index]):
                 continue
             member = _bank_member(guild, player_id)
@@ -1013,13 +1189,19 @@ class RPSArena(commands.Cog):
             loser_cfg = self.config.member_from_ids(guild.id, loser_id)
             winner_data = await winner_cfg.all()
             loser_data = await loser_cfg.all()
+            winner_games = _games_played(winner_data, season)
+            loser_games = _games_played(loser_data, season)
             # A rating left over from an earlier season was already reset in the summary.
             winner_rating = int(winner_data.get("rating") or 0)
+            winner_wins = int(winner_data.get("wins") or 0)
             if int(winner_data.get("season") or 0) != season:
                 winner_rating = START_RATING
+                winner_wins = 0
             loser_rating = int(loser_data.get("rating") or 0)
+            loser_losses = int(loser_data.get("losses") or 0)
             if int(loser_data.get("season") or 0) != season:
                 loser_rating = START_RATING
+                loser_losses = 0
             expected = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
             delta = max(1, round(K_FACTOR * (1 - expected)))
             loser_new = max(0, loser_rating - delta)
@@ -1050,10 +1232,12 @@ class RPSArena(commands.Cog):
             # Only the ladder keys are written: a whole-group write from these reads would
             # revert claim_day and anything else written while the match was running.
             await winner_cfg.rating.set(winner_rating + delta)
-            await winner_cfg.wins.set(int(winner_data.get("wins") or 0) + 1)
+            await winner_cfg.wins.set(winner_wins + 1)
+            await winner_cfg.games.set(winner_games + 1)
             await winner_cfg.season.set(season)
             await loser_cfg.rating.set(loser_new)
-            await loser_cfg.losses.set(int(loser_data.get("losses") or 0) + 1)
+            await loser_cfg.losses.set(loser_losses + 1)
+            await loser_cfg.games.set(loser_games + 1)
             await loser_cfg.season.set(season)
             try:
                 await bank.deposit_credits(_bank_member(guild, winner_id), prize)
@@ -1104,6 +1288,29 @@ class RPSArena(commands.Cog):
             self._expiry.pop((guild_id, token), None)
             self._challenges.pop((guild_id, token), None)
 
+    async def _on_menu(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        panel_id = int(getattr(interaction.message, "id", 0) or 0)
+        async with self._lock(guild):
+            if self._unloaded:
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return
+            data = await self.config.guild(guild).all()
+            if not await self._on_current_panel(interaction, data, panel_id):
+                return
+        view = self._track_view(GameMenuView(self, panel_id))
+        try:
+            await interaction.response.send_message(
+                "请选择要进行的操作：", view=view, ephemeral=True
+            )
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not open the game menu")
+            self._temp_views.discard(view)
+            await self._reply(interaction, "无法打开游戏菜单，请重试。")
+
     async def _on_challenge(
         self, interaction: discord.Interaction, command: bool = False
     ) -> None:
@@ -1120,7 +1327,7 @@ class RPSArena(commands.Cog):
             data = await cfg.all()
             if not await self._on_current_panel(interaction, data, command=command):
                 return
-            if _player_busy(data.get("matches") or {}, interaction.user.id):
+            if _player_busy(data, interaction.user.id):
                 await self._reply(interaction, "你已有对局正在进行，无法发起挑战。")
                 return
             if any(
@@ -1171,7 +1378,7 @@ class RPSArena(commands.Cog):
                 interaction, data, panel_id, edit_original=True
             ):
                 return
-            if _player_busy(data.get("matches") or {}, interaction.user.id):
+            if _player_busy(data, interaction.user.id):
                 await self._reply(
                     interaction, "你已有对局正在进行，无法发起挑战。", edit_original=True
                 )
@@ -1248,7 +1455,7 @@ class RPSArena(commands.Cog):
             data = await self.config.guild(guild).all()
             if not await self._on_current_panel(interaction, data, command=command):
                 return
-            if _player_busy(data.get("matches") or {}, user_id):
+            if _player_busy(data, user_id):
                 await self._reply(interaction, "你已有对局正在进行，无法应战。")
                 return
             pending = data.get("pending") or {}
@@ -1325,7 +1532,7 @@ class RPSArena(commands.Cog):
                     return
                 data = await cfg.all()
                 matches = dict(data.get("matches") or {})
-                if _player_busy(matches, user_id):
+                if _player_busy(data, user_id):
                     reply = "你已有对局正在进行，无法应战。"
                     return
                 pending = dict(data.get("pending") or {})
@@ -1610,10 +1817,12 @@ class RPSArena(commands.Cog):
             rating = int(member_data.get("rating") or 0)
             wins = int(member_data.get("wins") or 0)
             losses = int(member_data.get("losses") or 0)
+            games = _games_played(member_data, season)
         else:
             rating = START_RATING
             wins = 0
             losses = 0
+            games = 0
         claim_cfg = (
             self.config.user(ctx.author)
             if await bank.is_global()
@@ -1622,7 +1831,7 @@ class RPSArena(commands.Cog):
         claimed = int(await claim_cfg.claim_day() or 0) == _beijing_day(time.time())
         await self._answer(
             ctx,
-            f"本赛季积分 {rating} 分（{_tier(rating)}），{wins} 胜 {losses} 负。"
+            f"本赛季积分 {rating} 分（{_tier(rating)}），{games} 局 {wins} 胜 {losses} 负。"
             f"今日救济金：{'已领取' if claimed else '未领取'}。",
         )
 
@@ -1896,6 +2105,1194 @@ class RPSArena(commands.Cog):
         else:
             await self._cancel_match(guild, match, result)
 
+    def _bridge_season_over(self, data: dict) -> bool:
+        end = int(data.get("season_end") or 0)
+        return bool(end and end <= time.time())
+
+    def _bridge_wait_text(self, record: dict) -> str:
+        players = [int(player_id or 0) for player_id in (record.get("players") or [])]
+        return (
+            f"等待加入（{len(players)}/{BRIDGE_MAX_PLAYERS}）· "
+            f"<t:{int(float(record.get('expires_at') or 0))}:R> 截止。"
+        )
+
+    def _bridge_abort_text(self, record: Optional[dict], cleared: bool) -> str:
+        text = str((record or {}).get("text") or "断桥已取消，押注已退回。")
+        if cleared:
+            return text
+        return text + " 退还押注时遇到问题，请联系管理员。"
+
+    async def _bridge_live(
+        self, guild: discord.Guild, token: str, *, loaded_only: bool = True
+    ) -> bool:
+        """A table may act only while its record is still a live playing table."""
+        if loaded_only and self._unloaded:
+            return False
+        async with self._lock(guild):
+            record = (await self.config.guild(guild).bridge_tables() or {}).get(token)
+            return (
+                record is not None
+                and not record.get("cancelled")
+                and record.get("state") == "playing"
+            )
+
+    def _bridge_quiet(self, token: str) -> None:
+        """Stop every round and private pick view of a table that can no longer play."""
+        self._bridge_rounds.pop(token, None)
+        for view in list(self._round_views):
+            if getattr(view, "token", None) != token:
+                continue
+            view.stop()
+            for event in view.round.events.values():
+                event.set()
+            self._round_views.discard(view)
+
+    def _bridge_forget(self, token: str) -> None:
+        self._bridge_quiet(token)
+        self._bridge_interactions.pop(token, None)
+        self._bridge_messages.pop(token, None)
+        view = self._bridge_card_views.pop(token, None)
+        if view is not None:
+            view.stop()
+
+    def _bridge_card_view(self, record: dict):
+        """A waiting card keeps one action view for the life of the table. Reuse
+        it across edits so a failed edit cannot stop still-visible buttons, and
+        stop it only when the table leaves the waiting state or is forgotten."""
+        token = str(record.get("token") or "")
+        if record.get("state") == "waiting" and not record.get("cancelled"):
+            if token:
+                view = self._bridge_card_views.get(token)
+                if view is None or view.is_finished():
+                    view = bridge.BridgeTableView(self, token)
+                    self._bridge_card_views[token] = view
+                return view
+        previous = self._bridge_card_views.pop(token, None)
+        if previous is not None:
+            previous.stop()
+        return None
+
+    async def _post_bridge_card(
+        self, guild: discord.Guild, record: dict, text: str
+    ) -> Optional[discord.Message]:
+        try:
+            channel = self._panel_channel(guild, await self.config.guild(guild).all())
+            if channel is None:
+                return None
+            currency = await bank.get_currency_name(guild)
+            message = await channel.send(
+                embed=bridge.table_embed(record, text, currency),
+                view=self._bridge_card_view(record),
+            )
+            self._bridge_messages[record["token"]] = message
+            return message
+        except Exception:
+            log.exception(
+                "rpsarena: could not post the bridge card in guild %s", guild.id
+            )
+            return None
+
+    async def _edit_bridge_card(self, guild: discord.Guild, record: dict, text: str) -> None:
+        try:
+            message = self._bridge_messages.get(record.get("token"))
+            if message is None:
+                message_id = int(record.get("message_id") or 0)
+                if not message_id:
+                    return
+                channel = self._panel_channel(guild, await self.config.guild(guild).all())
+                if channel is None:
+                    return
+                message = await channel.fetch_message(message_id)
+            currency = await bank.get_currency_name(guild)
+            await message.edit(
+                embed=bridge.table_embed(record, text, currency),
+                view=self._bridge_card_view(record),
+            )
+        except Exception:
+            log.exception(
+                "rpsarena: could not edit the bridge card in guild %s", guild.id
+            )
+
+    async def _bridge_open(
+        self,
+        interaction: discord.Interaction,
+        wait: int = BRIDGE_WAIT_DEFAULT,
+        *,
+        command: bool = False,
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        minutes = int(wait)
+        if not BRIDGE_WAIT_MIN <= minutes <= BRIDGE_WAIT_MAX:
+            await self._reply(
+                interaction,
+                f"等待时间必须是 {BRIDGE_WAIT_MIN} 到 {BRIDGE_WAIT_MAX} 分钟。",
+            )
+            return
+        cfg = self.config.guild(guild)
+        reply = ""
+        aborted = None
+        token = ""
+        async with self._lock(guild):
+            if self._unloaded:
+                reply = "天梯正在重启，请稍后再试。"
+            else:
+                data = await cfg.all()
+                panel_id = (
+                    int(data.get("message_id") or 0)
+                    if command
+                    else getattr(interaction.message, "id", 0)
+                )
+                if not await self._on_current_panel(
+                    interaction, data, panel_id, command=command
+                ):
+                    return
+                currency = await bank.get_currency_name(guild)
+                if data.get("bridge_tables"):
+                    reply = "已有断桥桌，请等待这一桌结束。"
+                elif data.get("payouts"):
+                    reply = "赛季奖励发放中，请稍后再开断桥桌。"
+                elif self._bridge_season_over(data):
+                    reply = "赛季结算中，请稍后再开断桥桌。"
+                elif _bridge_busy(data, interaction.user.id):
+                    reply = "你已有对局正在进行，无法开设断桥桌。"
+                elif not await bank.can_spend(interaction.user, BRIDGE_TICKET):
+                    reply = f"你的余额不足，需要 {BRIDGE_TICKET} {currency}。"
+                else:
+                    before = await bank.get_balance(interaction.user)
+                    max_balance = await bank.get_max_balance(guild)
+                    if max_balance and before + BRIDGE_TICKET > max_balance:
+                        reply = f"门票超出了{currency}上限，无法开设断桥桌。"
+                    elif self._unloaded:
+                        reply = "天梯正在重启，请稍后再试。"
+                    else:
+                        token = secrets.token_hex(8)
+                        now = time.time()
+                        record = {
+                            "token": token,
+                            "stake": int(BRIDGE_TICKET),
+                            "host_id": int(interaction.user.id),
+                            "players": [int(interaction.user.id)],
+                            "before": [int(before)],
+                            "taking": [True],
+                            "charged": [False],
+                            "refunding": [False],
+                            "created_at": now,
+                            "expires_at": now + minutes * WAIT_UNIT,
+                            "message_id": 0,
+                            "state": "waiting",
+                            "verdict": {},
+                            "text": "",
+                        }
+                        tables = dict(data.get("bridge_tables") or {})
+                        tables[token] = record
+                        await cfg.bridge_tables.set(tables)
+                        try:
+                            await bank.withdraw_credits(
+                                interaction.user, BRIDGE_TICKET
+                            )
+                        except Exception:
+                            log.exception("rpsarena: bridge open withdrawal failed")
+                            if await self._refund_charged(
+                                guild, record, store="bridge_tables", only=[0]
+                            ):
+                                tables = dict(await cfg.bridge_tables() or {})
+                                tables.pop(token, None)
+                                await cfg.bridge_tables.set(tables)
+                                reply = "扣款失败，断桥桌未创建。"
+                            else:
+                                aborted = await self._bridge_abort_locked(
+                                    guild,
+                                    token,
+                                    "扣款失败，断桥桌已取消，押注待退还。",
+                                )
+                                reply = "扣款失败，断桥桌已取消，押注待退还。"
+                        else:
+                            tables = dict(await cfg.bridge_tables() or {})
+                            current = tables.get(token)
+                            if current is not None:
+                                current = {
+                                    **current,
+                                    "charged": [True],
+                                    "taking": [False],
+                                }
+                                tables[token] = current
+                                await cfg.bridge_tables.set(tables)
+                                record = current
+                            self._bridge_interactions[token] = {
+                                int(interaction.user.id): interaction
+                            }
+                            message = await self._post_bridge_card(
+                                guild, record, self._bridge_wait_text(record)
+                            )
+                            if message is not None:
+                                tables = dict(await cfg.bridge_tables() or {})
+                                if token in tables:
+                                    tables[token] = {
+                                        **tables[token],
+                                        "message_id": int(message.id),
+                                    }
+                                    await cfg.bridge_tables.set(tables)
+                                record = {**record, "message_id": int(message.id)}
+                            self._bridge_tasks[token] = asyncio.create_task(
+                                self._bridge_expire(guild, token)
+                            )
+                            reply = "断桥桌已创建，等待其他玩家加入。"
+        if aborted is not None:
+            await self._edit_bridge_card(
+                guild, aborted[0] or {}, self._bridge_abort_text(aborted[0], aborted[1])
+            )
+            if aborted[1]:
+                self._bridge_forget(token)
+        await self._reply(interaction, reply)
+
+    async def _bridge_join(
+        self, interaction: discord.Interaction, token: Optional[str] = None
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        cfg = self.config.guild(guild)
+        reply = ""
+        card = None
+        cleared = False
+        chosen_token = token or ""
+        async with self._lock(guild):
+            if self._unloaded:
+                reply = "天梯正在重启，请稍后再试。"
+            else:
+                data = await cfg.all()
+                tables = dict(data.get("bridge_tables") or {})
+                if not int(data.get("message_id") or 0):
+                    reply = "天梯尚未开启。"
+                elif not tables:
+                    reply = "当前没有断桥桌。"
+                elif data.get("payouts"):
+                    reply = "赛季奖励发放中，请稍后再加入。"
+                elif self._bridge_season_over(data):
+                    reply = "赛季结算中，请稍后再加入。"
+                else:
+                    chosen = token or next(iter(tables))
+                    chosen_token = chosen
+                    record = tables.get(chosen)
+                    if record is None or record.get("cancelled"):
+                        reply = "断桥桌已失效。"
+                    elif record.get("state") != "waiting":
+                        reply = "对局已开始，无法加入。"
+                    elif int(interaction.user.id) in [
+                        int(player_id or 0)
+                        for player_id in (record.get("players") or [])
+                    ]:
+                        reply = "你已在这桌。"
+                    elif len(record.get("players") or []) >= BRIDGE_MAX_PLAYERS:
+                        reply = "断桥桌已满。"
+                    elif _bridge_busy(data, interaction.user.id):
+                        reply = "你已有对局正在进行，无法加入。"
+                    elif not await bank.can_spend(interaction.user, BRIDGE_TICKET):
+                        currency = await bank.get_currency_name(guild)
+                        reply = f"你的余额不足，需要 {BRIDGE_TICKET} {currency}。"
+                    else:
+                        before = await bank.get_balance(interaction.user)
+                        max_balance = await bank.get_max_balance(guild)
+                        currency = await bank.get_currency_name(guild)
+                        if max_balance and before + BRIDGE_TICKET > max_balance:
+                            reply = f"门票超出了{currency}上限，无法加入。"
+                        elif self._unloaded:
+                            reply = "天梯正在重启，请稍后再试。"
+                        else:
+                            index = len(record.get("players") or [])
+                            record = {
+                                **record,
+                                "players": list(record.get("players") or [])
+                                + [int(interaction.user.id)],
+                                "before": list(record.get("before") or []) + [int(before)],
+                                "taking": list(record.get("taking") or []) + [True],
+                                "charged": list(record.get("charged") or []) + [False],
+                                "refunding": list(record.get("refunding") or []) + [False],
+                            }
+                            tables[chosen] = record
+                            await cfg.bridge_tables.set(tables)
+                            try:
+                                await bank.withdraw_credits(
+                                    interaction.user, BRIDGE_TICKET
+                                )
+                            except Exception:
+                                log.exception("rpsarena: bridge join withdrawal failed")
+                                if await self._refund_charged(
+                                    guild,
+                                    record,
+                                    store="bridge_tables",
+                                    only=[index],
+                                ):
+                                    tables = dict(await cfg.bridge_tables() or {})
+                                    current = tables.get(chosen)
+                                    if current is not None:
+                                        players = list(current.get("players") or [])
+                                        if index < len(players):
+                                            players.pop(index)
+                                        current = {
+                                            **current,
+                                            "players": players,
+                                        }
+                                        for key in (
+                                            "before",
+                                            "taking",
+                                            "charged",
+                                            "refunding",
+                                        ):
+                                            values = list(current.get(key) or [])
+                                            if index < len(values):
+                                                values.pop(index)
+                                            current[key] = values
+                                        tables[chosen] = current
+                                        await cfg.bridge_tables.set(tables)
+                                        card = (
+                                            current,
+                                            self._bridge_wait_text(current),
+                                        )
+                                    reply = "扣款失败，未能入座。"
+                                else:
+                                    record, cleared = await self._bridge_abort_locked(
+                                        guild,
+                                        chosen,
+                                        "扣款失败，断桥已取消，押注待退还。",
+                                    )
+                                    card = (
+                                        record or {},
+                                        self._bridge_abort_text(record, cleared),
+                                    )
+                                    reply = (
+                                        "扣款失败，断桥已取消，押注待退还。"
+                                    )
+                            else:
+                                tables = dict(await cfg.bridge_tables() or {})
+                                current = tables.get(chosen)
+                                if current is not None:
+                                    charged = list(current.get("charged") or [])
+                                    taking = list(current.get("taking") or [])
+                                    while len(charged) <= index:
+                                        charged.append(False)
+                                    while len(taking) <= index:
+                                        taking.append(False)
+                                    charged[index] = True
+                                    taking[index] = False
+                                    current = {
+                                        **current,
+                                        "charged": charged,
+                                        "taking": taking,
+                                    }
+                                    tables[chosen] = current
+                                    await cfg.bridge_tables.set(tables)
+                                    record = current
+                                self._bridge_interactions.setdefault(chosen, {})[
+                                    int(interaction.user.id)
+                                ] = interaction
+                                players = [
+                                    int(player_id or 0)
+                                    for player_id in (record.get("players") or [])
+                                ]
+                                if len(players) >= BRIDGE_MAX_PLAYERS and (
+                                    await self._bridge_start_locked(guild, chosen)
+                                ):
+                                    reply = "已加入，断桥对局开始。"
+                                    card = (
+                                        {**record, "state": "playing"},
+                                        "断桥对局开始。",
+                                    )
+                                elif len(players) >= BRIDGE_MAX_PLAYERS:
+                                    # The shared start path already aborted the
+                                    # table and updated its card; do not claim a
+                                    # refund that may still be retrying.
+                                    reply = "断桥未能开始，请查看桌卡。"
+                                else:
+                                    reply = (
+                                        f"已加入断桥桌（{len(players)}/{BRIDGE_MAX_PLAYERS}）。"
+                                    )
+                                    card = (record, self._bridge_wait_text(record))
+        if card is not None:
+            await self._edit_bridge_card(guild, card[0], card[1])
+        if cleared:
+            self._bridge_forget(chosen_token)
+        await self._reply(interaction, reply)
+
+    async def _bridge_leave(
+        self, interaction: discord.Interaction, token: Optional[str] = None
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        cfg = self.config.guild(guild)
+        reply = ""
+        card = None
+        cleared = False
+        async with self._lock(guild):
+            if self._unloaded:
+                reply = "天梯正在重启，请稍后再试。"
+            else:
+                data = await cfg.all()
+                tables = dict(data.get("bridge_tables") or {})
+                chosen = token or next(iter(tables), None)
+                record = tables.get(chosen) if chosen else None
+                if record is None or record.get("cancelled"):
+                    reply = "断桥桌已失效。"
+                elif record.get("state") != "waiting":
+                    reply = "对局已开始，无法离桌。"
+                else:
+                    players = [
+                        int(player_id or 0)
+                        for player_id in (record.get("players") or [])
+                    ]
+                    user_id = int(interaction.user.id)
+                    if user_id not in players:
+                        reply = "你不在这一桌。"
+                    else:
+                        index = players.index(user_id)
+                        if await self._refund_charged(
+                            guild,
+                            record,
+                            store="bridge_tables",
+                            only=[index],
+                        ):
+                            tables = dict(await cfg.bridge_tables() or {})
+                            current = tables.get(chosen)
+                            if current is not None:
+                                players = list(current.get("players") or [])
+                                if index < len(players):
+                                    players.pop(index)
+                                current = {**current, "players": players}
+                                for key in ("before", "taking", "charged", "refunding"):
+                                    values = list(current.get(key) or [])
+                                    if index < len(values):
+                                        values.pop(index)
+                                    current[key] = values
+                                if players:
+                                    if int(current.get("host_id") or 0) == user_id:
+                                        current["host_id"] = int(players[0])
+                                    tables[chosen] = current
+                                    await cfg.bridge_tables.set(tables)
+                                    card = (current, self._bridge_wait_text(current))
+                                else:
+                                    tables.pop(chosen, None)
+                                    await cfg.bridge_tables.set(tables)
+                                    cleared = True
+                                    card = (
+                                        {**current, "cancelled": True},
+                                        "断桥桌已无玩家，桌已关闭。",
+                                    )
+                            reply = "已离桌，押注已退回。"
+                        else:
+                            record, cleared = await self._bridge_abort_locked(
+                                guild,
+                                chosen,
+                                "离桌退款失败，断桥已取消，押注待退还。",
+                            )
+                            card = (
+                                record or {},
+                                self._bridge_abort_text(record, cleared),
+                            )
+                            reply = (
+                                "退款失败，断桥已取消，请联系管理员。"
+                                if not cleared
+                                else "退款失败，断桥已取消，押注已退回。"
+                            )
+        if card is not None:
+            await self._edit_bridge_card(guild, card[0], card[1])
+        if cleared:
+            self._bridge_forget(token or (card[0].get("token") if card else "") or "")
+        await self._reply(interaction, reply)
+
+    async def _bridge_cancel(
+        self, interaction: discord.Interaction, token: Optional[str] = None
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        cfg = self.config.guild(guild)
+        reply = ""
+        card = None
+        cleared = False
+        chosen = token or ""
+        async with self._lock(guild):
+            if self._unloaded:
+                reply = "天梯正在重启，请稍后再试。"
+            else:
+                data = await cfg.all()
+                tables = dict(data.get("bridge_tables") or {})
+                chosen = token or next(iter(tables), "")
+                record = tables.get(chosen) if chosen else None
+                if record is None or record.get("cancelled"):
+                    reply = "断桥桌已失效。"
+                elif int(record.get("host_id") or 0) != int(interaction.user.id):
+                    reply = "只有房主可以取消断桥桌。"
+                elif record.get("state") != "waiting":
+                    reply = "对局已开始，无法取消。"
+                else:
+                    record, cleared = await self._bridge_abort_locked(
+                        guild, chosen, "房主已取消断桥桌，押注已退回。"
+                    )
+                    card = (record or {}, self._bridge_abort_text(record, cleared))
+                    reply = (
+                        "已取消断桥桌，押注已退回。"
+                        if cleared
+                        else "取消失败，断桥桌已标记取消，押注待退还。"
+                    )
+        if card is not None:
+            await self._edit_bridge_card(guild, card[0], card[1])
+        if cleared:
+            self._bridge_forget(chosen)
+        await self._reply(interaction, reply)
+
+    async def _bridge_start(
+        self, interaction: discord.Interaction, token: Optional[str] = None
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        cfg = self.config.guild(guild)
+        reply = ""
+        card = None
+        cleared = False
+        chosen = token or ""
+        async with self._lock(guild):
+            if self._unloaded:
+                reply = "天梯正在重启，请稍后再试。"
+            else:
+                data = await cfg.all()
+                tables = dict(data.get("bridge_tables") or {})
+                chosen = token or next(iter(tables), "")
+                record = tables.get(chosen) if chosen else None
+                if record is None or record.get("cancelled"):
+                    reply = "断桥桌已失效。"
+                elif int(record.get("host_id") or 0) != int(interaction.user.id):
+                    reply = "只有房主可以开始对局。"
+                elif record.get("state") != "waiting":
+                    reply = "对局已开始。"
+                elif len(record.get("players") or []) < BRIDGE_MIN_PLAYERS:
+                    reply = f"至少需要 {BRIDGE_MIN_PLAYERS} 人才能开始。"
+                elif await self._bridge_start_locked(guild, chosen):
+                    reply = "断桥对局开始。"
+                    card = ({**record, "state": "playing"}, "断桥对局开始。")
+                else:
+                    # Season and uncharged-seat aborts are handled by the
+                    # shared start path, including a failed-refund card note.
+                    reply = "断桥未能开始，请查看桌卡。"
+        if card is not None:
+            await self._edit_bridge_card(guild, card[0], card[1])
+        if cleared:
+            self._bridge_forget(chosen)
+        await self._reply(interaction, reply)
+
+    async def _bridge_start_locked(
+        self, guild: discord.Guild, token: str
+    ) -> bool:
+        """The single start path for the eighth join, expiry and the host.
+        The caller holds the guild lock. Returns False after aborting the whole
+        table at a season boundary or when a seat has no proven charge."""
+        cfg = self.config.guild(guild)
+        tables = dict(await cfg.bridge_tables() or {})
+        current = tables.get(token)
+        if current is None or current.get("cancelled") or current.get("state") != "waiting":
+            return False
+        players = [int(player_id or 0) for player_id in (current.get("players") or [])]
+        if len(players) < BRIDGE_MIN_PLAYERS:
+            return False
+        if not _bridge_seats_paid(current):
+            # A seat without a proven charge cannot share a pot sized from the
+            # whole table: refund every charged seat and drop the whole table.
+            record, cleared = await self._bridge_abort_locked(
+                guild, token, "有座位尚未完成扣款，断桥已取消，押注已退回。"
+            )
+            if record is not None:
+                await self._edit_bridge_card(
+                    guild, record, self._bridge_abort_text(record, cleared)
+                )
+            if cleared:
+                self._bridge_forget(token)
+            return False
+        data = await cfg.all()
+        if self._bridge_season_over(data):
+            record, cleared = await self._bridge_abort_locked(
+                guild, token, "赛季结算中，断桥已取消，押注已退回。"
+            )
+            if record is not None:
+                await self._edit_bridge_card(
+                    guild, record, self._bridge_abort_text(record, cleared)
+                )
+            if cleared:
+                self._bridge_forget(token)
+            return False
+        tables[token] = {**current, "state": "playing", "text": "断桥对局进行中。"}
+        await cfg.bridge_tables.set(tables)
+        self._bridge_tasks[token] = asyncio.create_task(
+            self._bridge_play(guild, token)
+        )
+        return True
+
+    async def _bridge_expire(self, guild: discord.Guild, token: str) -> None:
+        guild_id = guild.id
+        try:
+            cfg = self.config.guild(guild)
+            data = await cfg.all()
+            record = (data.get("bridge_tables") or {}).get(token)
+            if record is None:
+                return
+            delay = float(record.get("expires_at") or 0) - time.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            aborted = None
+            started = None
+            async with self._lock(guild):
+                data = await cfg.all()
+                record = (data.get("bridge_tables") or {}).get(token)
+                if (
+                    record is None
+                    or record.get("cancelled")
+                    or record.get("state") != "waiting"
+                ):
+                    return
+                if len(record.get("players") or []) >= BRIDGE_MIN_PLAYERS:
+                    if await self._bridge_start_locked(guild, token):
+                        started = record
+                    else:
+                        # The start path already aborted and edited the card.
+                        return
+                else:
+                    reason = "等待人数不足，断桥已取消，押注已退回。"
+                if started is None:
+                    record, cleared = await self._bridge_abort_locked(
+                        guild, token, reason
+                    )
+                    aborted = (record, cleared)
+            if started is not None:
+                # Clear the waiting buttons as soon as the table starts playing.
+                await self._edit_bridge_card(
+                    guild, {**started, "state": "playing"}, "断桥对局开始。"
+                )
+            elif aborted is not None:
+                await self._edit_bridge_card(
+                    guild,
+                    aborted[0] or {},
+                    self._bridge_abort_text(aborted[0], aborted[1]),
+                )
+                if aborted[1]:
+                    self._bridge_forget(token)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("rpsarena: bridge expiry failed in guild %s", guild_id)
+        finally:
+            task = asyncio.current_task()
+            if self._bridge_tasks.get(token) is task:
+                self._bridge_tasks.pop(token, None)
+
+    async def _bridge_play(self, guild: discord.Guild, token: str) -> None:
+        cfg = self.config.guild(guild)
+        try:
+            async with self._lock(guild):
+                data = await cfg.all()
+                record = (data.get("bridge_tables") or {}).get(token)
+                if (
+                    record is None
+                    or record.get("cancelled")
+                    or record.get("state") != "playing"
+                ):
+                    return
+                players = [
+                    int(player_id or 0)
+                    for player_id in (record.get("players") or [])
+                ]
+            if len(players) < BRIDGE_MIN_PLAYERS:
+                return
+            scores = {player_id: 0 for player_id in players}
+            rounds = bridge.rounds_for(len(players))
+            loop = asyncio.get_running_loop()
+            for round_no in range(1, rounds + 1):
+                if self._unloaded:
+                    return
+                if not await self._bridge_live(guild, token):
+                    return
+                bridges = bridge.table_size(len(players))
+                values = bridge.shuffled_values(bridges)
+                round_ = ThrowRound(tuple(players))
+                round_.number = round_no
+                round_.bridges = bridges
+                round_.values = values
+                self._bridge_rounds[token] = round_
+                deadline = loop.time() + float(BRIDGE_ROUND_TIMEOUT)
+                views = []
+                timeout = int(BRIDGE_ROUND_TIMEOUT)
+                for player_id in players:
+                    view = bridge.BridgePickView(
+                        self, token, round_no, player_id, values
+                    )
+                    view.round = round_
+                    views.append(view)
+                    self._round_views.add(view)
+                    handle = self._bridge_interactions.get(token, {}).get(player_id)
+                    if handle is None:
+                        continue
+                    try:
+                        await handle.followup.send(
+                            f"第 {round_no}/{rounds} 轮选桥（{timeout} 秒内）：",
+                            view=view,
+                            ephemeral=True,
+                        )
+                    except Exception:
+                        log.exception(
+                            "rpsarena: could not prompt bridge player %s in guild %s",
+                            player_id,
+                            guild.id,
+                        )
+                picks, _timed_out = await self._wait_round(round_, deadline)
+                self._stop_views(views)
+                self._bridge_rounds.pop(token, None)
+                if self._unloaded:
+                    return
+                if not await self._bridge_live(guild, token):
+                    return
+                points = bridge.round_points(picks, values)
+                for player_id in players:
+                    scores[player_id] += int(points.get(player_id) or 0)
+                text = self._bridge_round_text(
+                    round_no, rounds, players, picks, values, scores
+                )
+                await self._edit_bridge_card(guild, record, text)
+            if self._unloaded:
+                return
+            if not await self._bridge_live(guild, token):
+                return
+            await self._bridge_settle(guild, token, scores)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("rpsarena: bridge table crashed in guild %s", guild.id)
+            if not self._unloaded:
+                await self._bridge_abort(guild, token, "断桥异常，押注已退回。")
+        finally:
+            self._bridge_rounds.pop(token, None)
+            task = asyncio.current_task()
+            if self._bridge_tasks.get(token) is task:
+                self._bridge_tasks.pop(token, None)
+
+    def _bridge_round_text(
+        self,
+        round_no: int,
+        rounds: int,
+        players: List[int],
+        picks: Dict[int, int],
+        values: List[int],
+        scores: Dict[int, int],
+    ) -> str:
+        lines = [f"第 {round_no}/{rounds} 轮揭晓。"]
+        for bridge_no in sorted(set(picks.values())):
+            pickers = [
+                player_id for player_id, own in picks.items() if own == bridge_no
+            ]
+            if not 1 <= bridge_no <= len(values):
+                continue
+            value = values[bridge_no - 1]
+            if len(pickers) == 1:
+                lines.append(
+                    f"{bridge_no} 号桥（{value} 分）：<@{pickers[0]}> 独得 {value} 分。"
+                )
+            else:
+                names = "、".join(f"<@{player_id}>" for player_id in pickers)
+                lines.append(f"{bridge_no} 号桥：{names} 同桥，全部坍塌。")
+        missing = [player_id for player_id in players if player_id not in picks]
+        if missing:
+            lines.append("未选：" + "、".join(f"<@{player_id}>" for player_id in missing))
+        lines.append(
+            "积分：" + "，".join(f"<@{player_id}> {scores[player_id]}" for player_id in players)
+        )
+        return "\n".join(lines)
+
+    async def _bridge_picked(
+        self,
+        interaction: discord.Interaction,
+        token: str,
+        round_no: int,
+        player_id: int,
+        bridge_no: int,
+    ) -> str:
+        """Validate one secret pick under the guild lock. Returns an error text
+        or an empty string. Nothing is persisted."""
+        guild = interaction.guild
+        if guild is None:
+            return "只能在服务器中使用。"
+        if int(interaction.user.id) != int(player_id):
+            return "这不是你的选桥面板。"
+        async with self._lock(guild):
+            if self._unloaded:
+                return "天梯正在重启，请稍后再试。"
+            record = (await self.config.guild(guild).bridge_tables() or {}).get(token)
+            if (
+                record is None
+                or record.get("cancelled")
+                or record.get("state") != "playing"
+            ):
+                return "这桌已结束。"
+            players = [
+                int(player_id or 0) for player_id in (record.get("players") or [])
+            ]
+            if int(interaction.user.id) not in players:
+                return "你不在这一桌。"
+            round_ = self._bridge_rounds.get(token)
+            if round_ is None or int(getattr(round_, "number", 0)) != int(round_no):
+                return "本轮已结束。"
+            bridges = int(getattr(round_, "bridges", 0) or 0)
+            if not 1 <= int(bridge_no) <= bridges:
+                return "没有这座桥。"
+            if not round_.pick(int(interaction.user.id), int(bridge_no)):
+                return "你已经选过了。"
+            return ""
+
+    async def _bridge_settle(
+        self, guild: discord.Guild, token: str, scores: Dict[int, int]
+    ) -> None:
+        cfg = self.config.guild(guild)
+        outcome = None
+        async with self._lock(guild):
+            data = await cfg.all()
+            record = (data.get("bridge_tables") or {}).get(token)
+            if (
+                record is None
+                or record.get("cancelled")
+                or record.get("verdict")
+                or record.get("state") != "playing"
+            ):
+                return
+            players = [int(player_id or 0) for player_id in (record.get("players") or [])]
+            if not players:
+                return
+            if not _bridge_seats_paid(record):
+                # The pot is stake * seats, so an uncharged seat is never paid
+                # out of it; refund every charged seat and settle nothing.
+                record, cleared = await self._bridge_abort_locked(
+                    guild, token, "有座位尚未完成扣款，断桥已取消，押注已退回。"
+                )
+                outcome = {
+                    "token": token,
+                    "record": record,
+                    "text": self._bridge_abort_text(record, cleared),
+                    "cleared": cleared,
+                    "failed": not cleared,
+                }
+            else:
+                score_list = [int(scores.get(player_id) or 0) for player_id in players]
+                total = int(record.get("stake") or 0) * len(players)
+                if sum(score_list) <= 0:
+                    record, cleared = await self._bridge_abort_locked(
+                        guild, token, "全场 0 分，押注已退回。"
+                    )
+                    outcome = {
+                        "token": token,
+                        "record": record,
+                        "text": self._bridge_abort_text(record, cleared),
+                        "cleared": cleared,
+                        "failed": not cleared,
+                    }
+                else:
+                    season = int(data.get("season") or 0)
+                    seats = []
+                    for player_id in players:
+                        member_data = await self.config.member_from_ids(
+                            guild.id, player_id
+                        ).all()
+                        rating = int(member_data.get("rating") or 0)
+                        wins = int(member_data.get("wins") or 0)
+                        losses = int(member_data.get("losses") or 0)
+                        if int(member_data.get("season") or 0) != season:
+                            rating = START_RATING
+                            wins = 0
+                            losses = 0
+                        seats.append(
+                            (rating, _games_played(member_data, season), wins, losses)
+                        )
+                    new_ratings = bridge.elo_ratings(
+                        [rating for rating, _games, _wins, _losses in seats], score_list
+                    )
+                    currency = await bank.get_currency_name(guild)
+                    before = [
+                        await bank.get_balance(_bank_member(guild, player_id))
+                        for player_id in players
+                    ]
+                    entries, fee, leftover = bridge.payout_entries(
+                        players, score_list, total, before
+                    )
+                    ratings_map = {}
+                    for seat, player_id in enumerate(players):
+                        ratings_map[str(player_id)] = {
+                            "rating": int(new_ratings[seat]),
+                            "games": int(seats[seat][1]) + 1,
+                            "wins": int(seats[seat][2]),
+                            "losses": int(seats[seat][3]),
+                        }
+                    text = self._bridge_final_text(entries, fee, leftover, currency)
+                    verdict = {
+                        "players": players,
+                        "season": season,
+                        "ratings": ratings_map,
+                        "payouts": entries,
+                        "fee": int(fee),
+                        "leftover": int(leftover),
+                        "text": text,
+                        "at": time.time(),
+                    }
+                    record = {
+                        **record,
+                        "state": "settled",
+                        "verdict": verdict,
+                        "text": text,
+                        "committed": False,
+                    }
+                    tables = dict(data.get("bridge_tables") or {})
+                    tables[token] = record
+                    await cfg.bridge_tables.set(tables)
+                    outcome = await self._bridge_commit_locked(guild, token)
+        if outcome is not None:
+            text = outcome["text"]
+            if outcome["failed"] and (outcome["record"] or {}).get("verdict"):
+                text += " 奖金发放失败，将在下次启动时补发。"
+            await self._edit_bridge_card(
+                guild,
+                outcome["record"] or {"token": token},
+                text,
+            )
+            if outcome["cleared"]:
+                self._bridge_forget(token)
+
+    def _bridge_final_text(
+        self, entries: List[dict], fee: int, leftover: int, currency: str
+    ) -> str:
+        lines = ["断桥结束。"]
+        for entry in entries:
+            lines.append(
+                f"{int(entry.get('rank') or 0)} 名 <@{int(entry.get('id') or 0)}> "
+                f"获得 {int(entry.get('amount') or 0)} {currency}"
+            )
+        if not entries:
+            lines.append("无人得分。")
+        tail = f"{fee} {currency} 手续费"
+        if leftover:
+            tail += f"与 {leftover} {currency} 余数"
+        lines.append(tail + "进入奖池。")
+        return "\n".join(lines)
+
+    async def _bridge_commit_locked(
+        self, guild: discord.Guild, token: str
+    ) -> dict:
+        """Finish a table whose verdict is already written: replay the absolute
+        member values, pay the payout rows once, then remove the table only when
+        every payout cleared. The caller holds the guild lock."""
+        cfg = self.config.guild(guild)
+        tables = dict(await cfg.bridge_tables() or {})
+        record = tables.get(token)
+        if record is None:
+            return {
+                "token": token,
+                "record": None,
+                "text": "",
+                "cleared": True,
+                "failed": False,
+            }
+        verdict = record.get("verdict") or {}
+        if not verdict:
+            return {
+                "token": token,
+                "record": record,
+                "text": str(record.get("text") or ""),
+                "cleared": False,
+                "failed": True,
+            }
+        season = int(verdict.get("season") or 0)
+        for member_id, row in (verdict.get("ratings") or {}).items():
+            member_cfg = self.config.member_from_ids(guild.id, int(member_id))
+            await member_cfg.rating.set(int(row.get("rating") or 0))
+            await member_cfg.games.set(int(row.get("games") or 0))
+            await member_cfg.wins.set(int(row.get("wins") or 0))
+            await member_cfg.losses.set(int(row.get("losses") or 0))
+            await member_cfg.season.set(season)
+        text = str(record.get("text") or verdict.get("text") or "")
+        if not record.get("committed"):
+            fresh = await cfg.all()
+            current = (fresh.get("bridge_tables") or {}).get(token)
+            if current is None:
+                return {
+                    "token": token,
+                    "record": record,
+                    "text": text,
+                    "cleared": True,
+                    "failed": False,
+                }
+            fresh_tables = dict(fresh.get("bridge_tables") or {})
+            fresh_tables[token] = {**current, "committed": True}
+            # One write carries the fee, the payout rows and the committed mark,
+            # so a retry can never add the fee or the rows a second time.
+            await cfg.set(
+                {
+                    **fresh,
+                    "pool": int(fresh.get("pool") or 0)
+                    + int(verdict.get("fee") or 0)
+                    + int(verdict.get("leftover") or 0),
+                    "payouts": list(fresh.get("payouts") or [])
+                    + [dict(entry) for entry in (verdict.get("payouts") or [])],
+                    "bridge_tables": fresh_tables,
+                }
+            )
+        fresh = await cfg.all()
+        # Always pay the current ledger, never a copy held by this table.
+        _paid, _codes, notes, cleared = await self._pay_payouts(
+            guild, fresh.get("payouts") or []
+        )
+        for note in notes:
+            if note not in text:
+                text += "\n" + note
+        if notes:
+            fresh_tables = dict(await cfg.bridge_tables() or {})
+            current = fresh_tables.get(token)
+            if current is not None:
+                record = {**current, "text": text}
+                fresh_tables[token] = record
+                await cfg.bridge_tables.set(fresh_tables)
+        if cleared:
+            fresh_tables = dict(await cfg.bridge_tables() or {})
+            fresh_tables.pop(token, None)
+            await cfg.bridge_tables.set(fresh_tables)
+        return {
+            "token": token,
+            "record": record,
+            "text": text,
+            "cleared": bool(cleared),
+            "failed": not cleared,
+        }
+
+    async def _bridge_abort_locked(
+        self, guild: discord.Guild, token: str, reason: str
+    ) -> Tuple[Optional[dict], bool]:
+        """Mark a not-settled table cancelled, refund every charged seat and only
+        pop the record after the refund cleared. A settled table is never
+        refunded here; it is left for the payout retry."""
+        cfg = self.config.guild(guild)
+        tables = dict(await cfg.bridge_tables() or {})
+        record = tables.get(token)
+        if record is None:
+            return None, True
+        if record.get("verdict"):
+            return record, False
+        record = {**record, "cancelled": True, "text": reason}
+        tables[token] = record
+        await cfg.bridge_tables.set(tables)
+        if await self._refund_charged(guild, record, store="bridge_tables"):
+            tables = dict(await cfg.bridge_tables() or {})
+            tables.pop(token, None)
+            await cfg.bridge_tables.set(tables)
+            return record, True
+        return record, False
+
+    async def _bridge_abort(
+        self, guild: discord.Guild, token: str, reason: str
+    ) -> bool:
+        async with self._lock(guild):
+            record, cleared = await self._bridge_abort_locked(guild, token, reason)
+        if record is not None:
+            if record.get("verdict"):
+                # A settlement that failed after its verdict is never refunded;
+                # recovery finishes it on the next attempt.
+                text = str(record.get("verdict", {}).get("text") or record.get("text") or "")
+            else:
+                text = self._bridge_abort_text(record, cleared)
+            await self._edit_bridge_card(guild, record, text)
+        if cleared:
+            self._bridge_forget(token)
+        return cleared
+
+    async def _bridge_recover_guild(self, guild: discord.Guild) -> None:
+        """A verdict table finishes settlement; every other table refunds.
+        A refund that fails keeps its record for the next attempt."""
+        cfg = self.config.guild(guild)
+        outcomes = []
+        async with self._lock(guild):
+            tables = dict(await cfg.bridge_tables() or {})
+            for token, record in list(tables.items()):
+                if record.get("verdict"):
+                    outcomes.append(await self._bridge_commit_locked(guild, token))
+                    continue
+                reason = "断桥因重启取消，押注已退回。"
+                if record.get("cancelled"):
+                    reason = str(record.get("text") or reason)
+                record, cleared = await self._bridge_abort_locked(
+                    guild, token, reason
+                )
+                outcomes.append(
+                    {
+                        "token": token,
+                        "record": record,
+                        "text": reason,
+                        "cleared": bool(cleared),
+                        "failed": not cleared,
+                    }
+                )
+        for outcome in outcomes:
+            text = outcome["text"]
+            if outcome["failed"]:
+                if (outcome["record"] or {}).get("verdict"):
+                    text += " 奖金发放失败，将在下次启动时补发。"
+                else:
+                    text += " 押注暂时无法退还，请联系管理员。"
+            await self._edit_bridge_card(
+                guild, outcome["record"] or {"token": outcome["token"]}, text
+            )
+            if outcome["cleared"]:
+                self._bridge_forget(outcome["token"])
+        await self._refresh(guild)
+
+    async def _bridge_tick_recover(self, guild: discord.Guild) -> None:
+        """On the season timer: finish verdict tables and retry an already
+        cancelled table's refund. A live waiting/playing table is never
+        cancelled by the timer; the season settlement waits for it."""
+        cfg = self.config.guild(guild)
+        outcomes = []
+        async with self._lock(guild):
+            for token, record in list((await cfg.bridge_tables() or {}).items()):
+                if record.get("verdict"):
+                    outcomes.append(await self._bridge_commit_locked(guild, token))
+                    continue
+                if not record.get("cancelled"):
+                    continue
+                reason = str(record.get("text") or "断桥已取消，押注已退回。")
+                record, cleared = await self._bridge_abort_locked(
+                    guild, token, reason
+                )
+                outcomes.append(
+                    {
+                        "token": token,
+                        "record": record,
+                        "text": reason,
+                        "cleared": bool(cleared),
+                        "failed": not cleared,
+                    }
+                )
+        for outcome in outcomes:
+            text = outcome["text"]
+            if outcome["failed"]:
+                if (outcome["record"] or {}).get("verdict"):
+                    text += " 奖金发放失败，将在下次启动时补发。"
+                else:
+                    text += " 押注暂时无法退还，请联系管理员。"
+            await self._edit_bridge_card(
+                guild, outcome["record"] or {"token": outcome["token"]}, text
+            )
+            if outcome["cleared"]:
+                self._bridge_forget(outcome["token"])
+        if outcomes:
+            await self._refresh(guild)
+
     async def _dm_code(self, user_id: int, code: str) -> None:
         user = self.bot.get_user(user_id)
         if user is None:
@@ -2052,7 +3449,7 @@ class RPSArena(commands.Cog):
             if self._delivering:
                 return False
             data = await cfg.all()
-            if data.get("matches"):
+            if data.get("matches") or data.get("bridge_tables"):
                 return False
             if data.get("payouts"):
                 paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
@@ -2186,10 +3583,18 @@ class RPSArena(commands.Cog):
     async def _season_tick(self, now: Optional[float] = None) -> None:
         current = time.time() if now is None else now
         for guild_id, data in (await self.config.all_guilds()).items():
+            if data.get("bridge_tables"):
+                guild = self.bot.get_guild(guild_id)
+                if guild is None:
+                    continue
+                # Settled payouts and a cancelled refund are retried first; a
+                # live table is never cancelled just because the timer ran.
+                await self._bridge_tick_recover(guild)
+                data = await self.config.guild_from_id(guild_id).all()
             if not int(data.get("channel_id") or 0) or not int(data.get("message_id") or 0):
                 continue
-            if data.get("matches"):
-                continue  # the settlement happens after every match finishes
+            if data.get("matches") or data.get("bridge_tables"):
+                continue  # the settlement happens after every match and table ends
             season_end = int(data.get("season_end") or 0)
             if not data.get("payouts") and not (season_end and season_end <= current):
                 continue
@@ -2205,8 +3610,10 @@ class RPSArena(commands.Cog):
         cfg = self.config.guild(guild)
         async with self._lock(guild):
             data = await cfg.all()
-            if data.get("matches"):
-                raise commands.UserFeedbackCheckFailure("有未结算的对局，无法重开天梯。")
+            if data.get("matches") or data.get("bridge_tables"):
+                raise commands.UserFeedbackCheckFailure(
+                    "有未结算的对局或断桥桌，无法重开天梯。"
+                )
             await cfg.pending.set({})
             self._forget_challenges(guild.id)
             await self._end_invites(guild, data, "大厅已重开", reopen=False)
@@ -2229,6 +3636,7 @@ class RPSArena(commands.Cog):
             raise commands.UserFeedbackCheckFailure("只能在服务器中使用。")
         cfg = self.config.guild(guild)
         settled = []
+        bridge_outcomes = []
         failed = False
         async with self._lock(guild):
             data = await cfg.all()
@@ -2264,6 +3672,32 @@ class RPSArena(commands.Cog):
                 else:
                     text = "对局因关闭天梯取消，押注已退回。"
                 await self._edit_match_message(guild, record, text, show_actions=False)
+            for token, record in list((await cfg.bridge_tables() or {}).items()):
+                if record.get("verdict"):
+                    # A settled table only owes its payouts; never refund it.
+                    result = await self._bridge_commit_locked(guild, token)
+                    bridge_outcomes.append(result)
+                    if result["failed"]:
+                        failed = True
+                    continue
+                record, cleared = await self._bridge_abort_locked(
+                    guild, token, "断桥因关闭天梯取消，押注已退回。"
+                )
+                bridge_outcomes.append(
+                    {
+                        "token": token,
+                        "record": record,
+                        "text": str(
+                            (record or {}).get("text")
+                            or "断桥因关闭天梯取消，押注已退回。"
+                        ),
+                        "cleared": bool(cleared),
+                        "failed": not cleared,
+                    }
+                )
+                if not cleared:
+                    failed = True
+                self._bridge_quiet(token)
             if not failed:
                 await self._delete_panel(guild)
                 await cfg.pending.set({})
@@ -2274,6 +3708,15 @@ class RPSArena(commands.Cog):
             await self._end_invites(guild, data, "天梯已关闭", reopen=False)
         for record in settled:
             self._match_messages.pop(record.get("token"), None)
+        for result in bridge_outcomes:
+            text = result["text"]
+            if result["failed"]:
+                text += " 押注或奖金暂时无法结清，请联系管理员。"
+            await self._edit_bridge_card(
+                guild, result["record"] or {"token": result["token"]}, text
+            )
+            if result["cleared"]:
+                self._bridge_forget(result["token"])
         if failed:
             # The refunded matches left the counts changed even though the close was refused.
             await self._refresh(guild)
@@ -2330,6 +3773,62 @@ class RPSArena(commands.Cog):
         """取消自己等待应战的挑战。"""
         await ctx.defer(ephemeral=True)
         await self._cancel_challenge(ctx)
+
+    @commands.hybrid_group(name="断桥", invoke_without_command=True)
+    @commands.guild_only()
+    async def 断桥(self, ctx: commands.Context) -> None:
+        """断桥：3 到 8 人的多人对局。"""
+        await ctx.send("请使用子命令：开桌、加入、离桌、开始、取消。")
+
+    @断桥.command(name="开桌")
+    @app_commands.describe(等待="等待加入的分钟数（1 到 5）")
+    async def 断桥开桌(
+        self,
+        ctx: commands.Context,
+        等待: app_commands.Range[int, BRIDGE_WAIT_MIN, BRIDGE_WAIT_MAX] = BRIDGE_WAIT_DEFAULT,
+    ) -> None:
+        """开一桌断桥（等待 1 到 5 分钟，默认 2）。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await ctx.defer(ephemeral=True)
+        await self._bridge_open(ctx.interaction, int(等待), command=True)
+
+    @断桥.command(name="加入")
+    async def 断桥加入(self, ctx: commands.Context) -> None:
+        """加入当前的断桥桌。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await ctx.defer(ephemeral=True)
+        await self._bridge_join(ctx.interaction)
+
+    @断桥.command(name="离桌")
+    async def 断桥离桌(self, ctx: commands.Context) -> None:
+        """在等待阶段离开断桥桌并退回门票。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await ctx.defer(ephemeral=True)
+        await self._bridge_leave(ctx.interaction)
+
+    @断桥.command(name="开始")
+    async def 断桥开始(self, ctx: commands.Context) -> None:
+        """房主在至少 3 人时提前开始断桥。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await ctx.defer(ephemeral=True)
+        await self._bridge_start(ctx.interaction)
+
+    @断桥.command(name="取消")
+    async def 断桥取消(self, ctx: commands.Context) -> None:
+        """房主取消等待中的断桥桌并退回门票。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            return
+        await ctx.defer(ephemeral=True)
+        await self._bridge_cancel(ctx.interaction)
 
     @commands.hybrid_group(
         name="猜拳天梯管理", invoke_without_command=True, aliases=["rpsarena"]
@@ -2403,6 +3902,11 @@ class RPSArena(commands.Cog):
                 await cfg.codes.set(codes)
                 reply = f"已加入第 {rank} 名的兑换码，当前存有 {len(queue)} 个"
         await ctx.send(reply)
+
+
+# Imported after every package definition: bridge.py reads the constants above
+# through the module at call time, so a test may still monkey-patch them.
+from . import bridge  # noqa: E402
 
 
 async def setup(bot: Red) -> None:
