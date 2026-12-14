@@ -28,6 +28,7 @@ K_FACTOR = 32
 MAX_CONCURRENT_MATCHES = 10
 PENDING_CAP = 25
 REVENGE_TIMEOUT = 60.0
+MIN_TTL = 60
 DEFAULT_TTL = 60
 MAX_TTL = 600
 PRIZES = [25, 18, 14, 11, 9, 8, 6, 4, 3, 2]
@@ -242,9 +243,14 @@ class ResultView(discord.ui.View):
         button.disabled = True
         button.style = discord.ButtonStyle.gray
         await interaction.response.edit_message(view=self)
-        await self.cog._revenge_clicked(interaction, self)
+        try:
+            await self.cog._revenge_clicked(interaction, self)
+        finally:
+            # This popup has served its purpose; drop it from the safety net.
+            self.cog._discard_view(self)
 
     async def on_timeout(self) -> None:
+        self.cog._discard_view(self)
         for child in self.children:
             child.disabled = True
         if self.message is not None:
@@ -255,12 +261,20 @@ class ResultView(discord.ui.View):
 
 
 class RevengeResponseView(discord.ui.View):
-    """The winner's accept/decline dialog for a revenge request."""
+    """The winner's accept/decline dialog. It carries the offer id it was born for:
+    a stale dialog must never act on a newer offer that reused the key."""
 
-    def __init__(self, cog: "RPSArena", key: Tuple[int, int], winner_id: int) -> None:
+    def __init__(
+        self,
+        cog: "RPSArena",
+        key: Tuple[int, int],
+        offer_id: str,
+        winner_id: int,
+    ) -> None:
         super().__init__(timeout=REVENGE_TIMEOUT)
         self.cog = cog
         self.key = key
+        self.offer_id = offer_id
         self.winner_id = winner_id
         self.message = None
 
@@ -272,7 +286,10 @@ class RevengeResponseView(discord.ui.View):
             child.disabled = True
         await interaction.response.edit_message(view=self)
         self.stop()
-        await self.cog._revenge_responded(interaction, self.key, accept)
+        try:
+            await self.cog._revenge_responded(interaction, self.key, self.offer_id, accept)
+        finally:
+            self.cog._discard_view(self)
 
     @discord.ui.button(label="接受", style=discord.ButtonStyle.success, custom_id="rpsarena_revenge_accept")
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -283,6 +300,7 @@ class RevengeResponseView(discord.ui.View):
         await self._respond(interaction, False)
 
     async def on_timeout(self) -> None:
+        self.cog._discard_view(self)
         for child in self.children:
             child.disabled = True
         if self.message is not None:
@@ -553,16 +571,27 @@ class RPSArena(commands.Cog):
         if task is not None:
             task.cancel()
 
+    def _discard_view(self, view) -> None:
+        """Retire a revenge view from the unload safety net. Called on every terminal
+        path so the set never grows over the process lifetime."""
+        if view is None:
+            return
+        view.stop()
+        self._revenge_views.discard(view)
+
     def _retire_offer(self, key: Tuple[int, int], offer: dict) -> None:
         if self._revenges.get(key) is offer:
             self._revenges.pop(key, None)
         self._cancel_expire(offer)
+        # A retired offer kills its dialog: a stale button must never answer a
+        # newer offer that reused the key.
+        self._discard_view(offer.get("response_view"))
 
     def _forget_revenges(self, guild_id: int) -> None:
         for key in [key for key in self._revenges if key[0] == guild_id]:
-            offer = self._revenges.pop(key, None)
+            offer = self._revenges.get(key)
             if offer is not None:
-                self._cancel_expire(offer)
+                self._retire_offer(key, offer)
 
     def _forget_revenges_all(self) -> None:
         for offer in self._revenges.values():
@@ -572,13 +601,45 @@ class RPSArena(commands.Cog):
             view.stop()
         self._revenge_views.clear()
 
+    def _revenge_busy(self, guild_id: int, user_id: int) -> bool:
+        """A pending revenge offer freezes both sides out of normal challenges.
+        Only offers still awaiting a response count: the accepted offer is
+        mid-start under the guild lock and must not refuse itself."""
+        for key, offer in self._revenges.items():
+            if key[0] != guild_id:
+                continue
+            if offer.get("status") != "offered":
+                continue
+            if user_id in (
+                int(offer.get("loser_id") or 0),
+                int(offer.get("winner_id") or 0),
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _live_match_count(matches: dict) -> int:
+        """Only undecided matches count against the cap. Records left behind by a
+        failed payout or refund are settled by the recovery pass on the next reload;
+        counting them would let ten stuck rows freeze the whole ladder forever."""
+        return sum(
+            1
+            for record in matches.values()
+            if not record.get("winner") and not record.get("cancelled")
+        )
+
     async def _guild_ttl(self, guild: Optional[discord.Guild]) -> int:
         if guild is None:
             return 0
         try:
-            return int(await self.config.guild(guild).message_ttl() or 0)
+            ttl = int(await self.config.guild(guild).message_ttl() or 0)
         except Exception:
             return 0
+        # A TTL below the gameplay windows would delete live throw prompts and
+        # revenge dialogs; clamp instead of trusting the stored value.
+        if 0 < ttl < MIN_TTL:
+            return MIN_TTL
+        return ttl
 
     def _schedule_delete(self, message, guild: discord.Guild, state_key=None) -> None:
         """Arm the TTL timer for a public message. The panel is exempt: nothing
@@ -805,8 +866,10 @@ class RPSArena(commands.Cog):
                 InvitationView(self, guild.id, data, token, record["wait"])
             )
             message = await channel.send(embed=embed, view=view)
-            # The invitation is a state card: it survives until its last edit plus TTL.
-            self._schedule_delete(message, guild)
+            # A pending invitation is a live affordance (accept/cancel buttons for a
+            # challenge that may wait up to 5 minutes): it is never TTL-deleted. Every
+            # lifecycle exit edits it — _end_invites on expiry/cancel/close/season,
+            # _post_match on conversion — and those edits arm the timer.
             return message
         except Exception:
             log.exception("rpsarena: could not post invitation in guild %s", guild.id)
@@ -1462,11 +1525,18 @@ class RPSArena(commands.Cog):
                     interaction, "你已有对局正在进行，无法发起挑战。", edit_original=True
                 )
                 return
-            if len(data.get("matches") or {}) >= MAX_CONCURRENT_MATCHES:
+            if self._live_match_count(data.get("matches") or {}) >= MAX_CONCURRENT_MATCHES:
                 # The Discord channel bucket saturates around this many live cards.
                 await self._reply(
                     interaction,
                     f"当前对局数已达上限（{MAX_CONCURRENT_MATCHES} 局），请稍后再战。",
+                    edit_original=True,
+                )
+                return
+            if self._revenge_busy(guild.id, interaction.user.id):
+                await self._reply(
+                    interaction,
+                    "你有复仇申请正在等待回应，请先处理。",
                     edit_original=True,
                 )
                 return
@@ -1629,10 +1699,13 @@ class RPSArena(commands.Cog):
                 if _player_busy(matches, user_id):
                     reply = "你已有对局正在进行，无法应战。"
                     return
-                if len(matches) >= MAX_CONCURRENT_MATCHES:
+                if self._live_match_count(matches) >= MAX_CONCURRENT_MATCHES:
                     reply = (
                         f"当前对局数已达上限（{MAX_CONCURRENT_MATCHES} 局），请稍后再战。"
                     )
+                    return
+                if self._revenge_busy(guild.id, user_id):
+                    reply = "你有复仇申请正在等待回应，请先处理。"
                     return
                 pending = dict(data.get("pending") or {})
                 chosen = pending.get(token)
@@ -2183,19 +2256,23 @@ class RPSArena(commands.Cog):
         loser_id = p2 if winner_id == p1 else p1
         stake = int(match["stake"])
         season = int(await self.config.guild(guild).season() or 0)
-        members = await self.config.all_members(guild)
+        # Normalize at the boundary: the member keys' type depends on the driver.
+        raw_members = await self.config.all_members(guild)
+        members = {int(member_id): data for member_id, data in raw_members.items()}
         rank = {
-            int(member_id): index + 1
+            member_id: index + 1
             for index, (member_id, *_rest) in enumerate(_standings(members, season))
         }
 
         def rating_of(player_id: int) -> int:
-            data = members.get(str(player_id)) or {}
+            data = members.get(player_id) or {}
             value = int(data.get("rating") or 0)
             return value if int(data.get("season") or 0) == season else START_RATING
 
         currency = await bank.get_currency_name(guild)
-        can_revenge = await bank.can_spend(_bank_member(guild, loser_id), stake)
+        can_revenge = not self._unloaded and await bank.can_spend(
+            _bank_member(guild, loser_id), stake
+        )
         lines = []
         for player_id in (winner_id, loser_id):
             value = rating_of(player_id)
@@ -2210,8 +2287,12 @@ class RPSArena(commands.Cog):
             title="对局结束", color=discord.Color.gold(), description=result_text
         )
         embed.add_field(name="当前状态", value="\n".join(lines), inline=False)
-        if can_revenge:
-            embed.set_footer(text="60 秒内败方可发起复仇，接受后立即以原押注再战一局。")
+        if self._unloaded:
+            embed.set_footer(text="天梯正在重启，复仇暂不可用。")
+        elif can_revenge:
+            embed.set_footer(
+                text=f"{int(REVENGE_TIMEOUT)} 秒内败方可发起复仇，接受后立即以原押注再战一局。"
+            )
         else:
             embed.set_footer(text=f"败方余额不足 {stake} {currency}，无法发起复仇。")
         key = (guild.id, loser_id)
@@ -2252,8 +2333,14 @@ class RPSArena(commands.Cog):
             offer = self._revenges.get(key)
             if offer is None or offer.get("status") != "offered":
                 return
+            # Settle the state synchronously and detach every reference, but never
+            # cancel this task itself: _retire_offer would cancel the very coroutine
+            # that is about to notify the loser, and the note would never be sent.
             offer["status"] = "expired"
-            self._retire_offer(key, offer)
+            if self._revenges.get(key) is offer:
+                self._revenges.pop(key, None)
+            offer.pop("expire_task", None)
+            self._discard_view(offer.get("response_view"))
             await self._revenge_note(guild, offer, "对方未回应，复仇申请已过期。")
         except asyncio.CancelledError:
             raise
@@ -2292,12 +2379,8 @@ class RPSArena(commands.Cog):
                     for record in (data.get("pending") or {}).values()
                 ):
                     error = "双方中已有人挂出了挑战，请先处理。"
-                elif any(
-                    view.loser_id
-                    in (int(other.get("loser_id") or 0), int(other.get("winner_id") or 0))
-                    or view.winner_id
-                    in (int(other.get("loser_id") or 0), int(other.get("winner_id") or 0))
-                    for other in self._revenges.values()
+                elif self._revenge_busy(guild.id, view.loser_id) or self._revenge_busy(
+                    guild.id, view.winner_id
                 ):
                     error = "已有复仇申请等待回应。"
                 elif int(data.get("season_end") or 0) and int(data["season_end"]) <= time.time():
@@ -2311,7 +2394,10 @@ class RPSArena(commands.Cog):
                 handle = await interaction.followup.send(error, ephemeral=True)
                 await self._ttl_ephemeral(interaction, handle)
                 return
+            offer_id = secrets.token_hex(8)
+            response_view = RevengeResponseView(self, key, offer_id, view.winner_id)
             offer = {
+                "id": offer_id,
                 "loser_id": view.loser_id,
                 "winner_id": view.winner_id,
                 "stake": view.stake,
@@ -2321,9 +2407,11 @@ class RPSArena(commands.Cog):
                 "loser_popup": view.message,
                 "loser_interaction": interaction,
                 "winner_interaction": view.winner_side,
+                "response_view": response_view,
             }
             self._revenges[key] = offer
             offer["expire_task"] = asyncio.create_task(self._revenge_expire(guild, key))
+        self._revenge_views.add(response_view)
         await self._revenge_note(guild, offer, "已向对方发送复仇申请，等待回应。")
         currency = await bank.get_currency_name(guild)
         confirm = discord.Embed(
@@ -2334,13 +2422,13 @@ class RPSArena(commands.Cog):
             ),
             color=discord.Color.orange(),
         )
-        response_view = RevengeResponseView(self, key, view.winner_id)
-        self._revenge_views.add(response_view)
         try:
             handle = await offer["winner_interaction"].followup.send(
                 embed=confirm, view=response_view, ephemeral=True
             )
-        except (discord.HTTPException, discord.InteractionResponded):
+        except Exception:
+            # Any delivery failure must roll the offer back; a bare RuntimeError from
+            # a proxied HTTP client is as fatal to this request as a Discord error.
             log.exception(
                 "rpsarena: could not deliver the revenge request in guild %s", guild.id
             )
@@ -2354,7 +2442,11 @@ class RPSArena(commands.Cog):
         await self._ttl_ephemeral(offer["winner_interaction"], handle)
 
     async def _revenge_responded(
-        self, interaction: discord.Interaction, key: Tuple[int, int], accept: bool
+        self,
+        interaction: discord.Interaction,
+        key: Tuple[int, int],
+        offer_id: str,
+        accept: bool,
     ) -> None:
         guild = interaction.guild
         if guild is None:
@@ -2362,7 +2454,12 @@ class RPSArena(commands.Cog):
         if not accept:
             declined = None
             offer = self._revenges.get(key)
-            if offer is not None and offer.get("status") == "offered":
+            if (
+                offer is not None
+                and offer.get("status") == "offered"
+                and offer.get("id") == offer_id
+                and interaction.user.id == int(offer.get("winner_id") or 0)
+            ):
                 offer["status"] = "declined"
                 declined = offer
                 self._retire_offer(key, offer)
@@ -2377,7 +2474,13 @@ class RPSArena(commands.Cog):
         offer = None
         async with self._lock(guild):
             offer = self._revenges.get(key)
-            if offer is None or offer.get("status") != "offered":
+            # Identity first: a stale dialog must never answer an offer it was not
+            # born for, even if a newer offer reused the key.
+            if offer is None or offer.get("id") != offer_id:
+                error = "该复仇申请已失效。"
+            elif interaction.user.id != int(offer.get("winner_id") or 0):
+                error = "该复仇申请已失效。"
+            elif offer.get("status") != "offered":
                 error = "该复仇申请已失效。"
             elif time.time() >= float(offer.get("at") or 0) + REVENGE_TIMEOUT:
                 offer["status"] = "expired"
@@ -2390,85 +2493,88 @@ class RPSArena(commands.Cog):
                 loser_id = int(offer["loser_id"])
                 winner_id = int(offer["winner_id"])
                 stake = int(offer["stake"])
-                data = await cfg.all()
-                matches = dict(data.get("matches") or {})
-                season_end = int(data.get("season_end") or 0)
-                if self._unloaded:
-                    error = "天梯正在重启，复仇已取消。"
-                elif not int(data.get("message_id") or 0):
-                    error = "天梯尚未开启，复仇已取消。"
-                elif _player_busy(matches, loser_id) or _player_busy(matches, winner_id):
-                    error = "双方中已有人进入对局，复仇已取消。"
-                elif any(
-                    int(record.get("challenger_id") or 0) in (loser_id, winner_id)
-                    for record in (data.get("pending") or {}).values()
-                ):
-                    error = "双方中已有人挂出了挑战，复仇已取消。"
-                elif any(
-                    other_key != key
-                    and (
-                        loser_id
-                        in (int(other.get("loser_id") or 0), int(other.get("winner_id") or 0))
-                        or winner_id
-                        in (int(other.get("loser_id") or 0), int(other.get("winner_id") or 0))
-                    )
-                    for other_key, other in self._revenges.items()
-                ):
-                    error = "已有其他复仇申请等待回应，复仇已取消。"
-                elif season_end and season_end <= time.time():
-                    error = "赛季结算中，无法开始复仇对局。"
-                elif len(matches) >= MAX_CONCURRENT_MATCHES:
-                    error = f"当前对局数已达上限（{MAX_CONCURRENT_MATCHES} 局），无法开始复仇。"
-                else:
-                    loser_member = _bank_member(guild, loser_id)
-                    winner_member = _bank_member(guild, winner_id)
-                    currency = await bank.get_currency_name(guild)
-                    if not await bank.can_spend(loser_member, stake):
-                        error = f"对方余额不足，需要 {stake} {currency}，复仇已取消。"
-                    elif not await bank.can_spend(winner_member, stake):
-                        error = f"你的余额不足，需要 {stake} {currency}，复仇已取消。"
+                try:
+                    data = await cfg.all()
+                    matches = dict(data.get("matches") or {})
+                    season_end = int(data.get("season_end") or 0)
+                    if self._unloaded:
+                        error = "天梯正在重启，复仇已取消。"
+                    elif not int(data.get("message_id") or 0):
+                        error = "天梯尚未开启，复仇已取消。"
+                    elif _player_busy(matches, loser_id) or _player_busy(matches, winner_id):
+                        error = "双方中已有人进入对局，复仇已取消。"
+                    elif any(
+                        int(record.get("challenger_id") or 0) in (loser_id, winner_id)
+                        for record in (data.get("pending") or {}).values()
+                    ):
+                        error = "双方中已有人挂出了挑战，复仇已取消。"
+                    elif self._revenge_busy(guild.id, loser_id) or self._revenge_busy(
+                        guild.id, winner_id
+                    ):
+                        error = "已有其他复仇申请等待回应，复仇已取消。"
+                    elif season_end and season_end <= time.time():
+                        error = "赛季结算中，无法开始复仇对局。"
+                    elif self._live_match_count(matches) >= MAX_CONCURRENT_MATCHES:
+                        error = f"当前对局数已达上限（{MAX_CONCURRENT_MATCHES} 局），无法开始复仇。"
                     else:
-                        before = [
-                            await bank.get_balance(loser_member),
-                            await bank.get_balance(winner_member),
-                        ]
-                        max_balance = await bank.get_max_balance(guild)
-                        if max_balance and max(before) + stake > max_balance:
-                            error = f"押注超出了{currency}上限，无法开始对局。"
-                    if not error:
-                        match = {
-                            "p1": loser_id,
-                            "p2": winner_id,
-                            "stake": stake,
-                            "token": secrets.token_hex(8),
-                            "before": before,
-                            "charged": [False, False],
-                            "taking": [False, False],
-                        }
-                        matches[match["token"]] = match
-                        await cfg.matches.set(matches)
-                        if self._unloaded:
-                            matches.pop(match["token"], None)
-                            await cfg.matches.set(matches)
-                            match = None
-                            error = "天梯正在重启，复仇已取消。"
+                        loser_member = _bank_member(guild, loser_id)
+                        winner_member = _bank_member(guild, winner_id)
+                        currency = await bank.get_currency_name(guild)
+                        if not await bank.can_spend(loser_member, stake):
+                            error = f"对方余额不足，需要 {stake} {currency}，复仇已取消。"
+                        elif not await bank.can_spend(winner_member, stake):
+                            error = f"你的余额不足，需要 {stake} {currency}，复仇已取消。"
                         else:
-                            charge_error = await self._charge_pair(
-                                guild, match, loser_member, winner_member
-                            )
-                            if charge_error:
+                            before = [
+                                await bank.get_balance(loser_member),
+                                await bank.get_balance(winner_member),
+                            ]
+                            max_balance = await bank.get_max_balance(guild)
+                            if max_balance and max(before) + stake > max_balance:
+                                error = f"押注超出了{currency}上限，无法开始对局。"
+                        if not error:
+                            match = {
+                                "p1": loser_id,
+                                "p2": winner_id,
+                                "stake": stake,
+                                "token": secrets.token_hex(8),
+                                "before": before,
+                                "charged": [False, False],
+                                "taking": [False, False],
+                            }
+                            matches[match["token"]] = match
+                            await cfg.matches.set(matches)
+                            if self._unloaded:
+                                matches.pop(match["token"], None)
+                                await cfg.matches.set(matches)
                                 match = None
-                                error = charge_error
-                offer["status"] = "started" if match is not None else "failed"
-                self._retire_offer(key, offer)
-        if offer is None:
-            return
+                                error = "天梯正在重启，复仇已取消。"
+                            else:
+                                charge_error = await self._charge_pair(
+                                    guild, match, loser_member, winner_member
+                                )
+                                if charge_error:
+                                    match = None
+                                    error = charge_error
+                except Exception:
+                    # Anything escaping here (storage down, bank down) must never
+                    # leave a mid-flight offer without an expiry: the finally below
+                    # plus this catch guarantee the offer is always retired.
+                    log.exception("rpsarena: revenge acceptance failed")
+                    match = None
+                    error = "复仇对局开启失败，请稍后再试。"
+                finally:
+                    # Guaranteed teardown: the offer never survives the resolution.
+                    offer["status"] = "started" if match is not None else "failed"
+                    self._retire_offer(key, offer)
         if error:
+            # A stale dialog still deserves an answer, even after the offer it
+            # named is long gone (offer is None here).
             handle = await interaction.followup.send(error, ephemeral=True)
             await self._ttl_ephemeral(interaction, handle)
-            if error == "该复仇申请已过期。":
+            if offer is not None and error == "该复仇申请已过期。":
                 await self._revenge_note(guild, offer, "复仇申请因超过有效时间失效。")
-            elif error not in ("该复仇申请已失效。",):
+            elif offer is not None and error not in ("该复仇申请已失效。",):
                 await self._revenge_note(guild, offer, "复仇申请失效，对局未能开始。")
             return
         await self._revenge_note(guild, offer, "对方已接受复仇，对局开始！")
@@ -2995,7 +3101,7 @@ class RPSArena(commands.Cog):
     @猜拳天梯管理.command(name="消息清除")
     @checks.admin_or_permissions(manage_guild=True)
     @app_commands.rename(seconds="秒数")
-    @app_commands.describe(seconds="多少秒后自动清除；0 为不清除")
+    @app_commands.describe(seconds="多少秒后自动清除；0 为不清除，最小 60")
     async def 消息清除(
         self, ctx: commands.Context, seconds: Optional[int] = None
     ) -> None:
@@ -3013,8 +3119,13 @@ class RPSArena(commands.Cog):
                 else f"除主面板外，消息会在 {current} 秒后自动清除。"
             )
             return
-        if seconds < 0 or seconds > MAX_TTL:
-            raise commands.UserFeedbackCheckFailure(f"秒数必须在 0 到 {MAX_TTL} 之间。")
+        if seconds != 0 and seconds < MIN_TTL:
+            raise commands.UserFeedbackCheckFailure(
+                f"秒数必须为 0（不清除）或 {MIN_TTL} 到 {MAX_TTL} 之间："
+                f"低于 {MIN_TTL} 秒会删掉进行中的出拳提示和复仇确认框。"
+            )
+        if seconds > MAX_TTL:
+            raise commands.UserFeedbackCheckFailure(f"秒数不能超过 {MAX_TTL}。")
         await cfg.message_ttl.set(seconds)
         if seconds == 0:
             await ctx.send("已关闭消息自动清除，消息将一直保留。")
