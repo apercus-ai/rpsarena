@@ -1,0 +1,779 @@
+rpsarena: match crashed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1822, in _accept
+    await self._play(guild, match, stored, interaction)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2085, in _play
+    handle = await p1_interaction.followup.send(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1262, in explode
+    raise RuntimeError("followup failed")
+RuntimeError: followup failed
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1248, in _charge_pair
+    await bank.withdraw_credits(ib, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1284, in withdraw
+    raise ValueError("Insufficient funds")
+ValueError: Insufficient funds
+rpsarena: could not refund 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1248, in _charge_pair
+    await bank.withdraw_credits(ib, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1284, in withdraw
+    raise ValueError("Insufficient funds")
+ValueError: Insufficient funds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1288, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not refund 515151515151515102 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1377, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: payout failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1408, in _settle_match
+    await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1418, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+D:\develop\Repository\rpsarena\tests\test_rpsarena.py:1480: DeprecationWarning: label is deprecated, use discord.ui.Label instead.
+  assert modal.wait_minutes.label == "等待时间（分钟）"
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1248, in _charge_pair
+    await bank.withdraw_credits(ib, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1604, in withdraw
+    raise ValueError("Insufficient funds")
+ValueError: Insufficient funds
+rpsarena: could not refund 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1248, in _charge_pair
+    await bank.withdraw_credits(ib, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1604, in withdraw
+    raise ValueError("Insufficient funds")
+ValueError: Insufficient funds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1608, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: payout failed for 515151515151515102 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2676, in _pay_payouts
+    await bank.deposit_credits(member, amount)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 1884, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: payout for 515151515151515101 in guild 424242424242424242 moved mid-payout; returning 250 to the pool
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1248, in _charge_pair
+    await bank.withdraw_credits(ib, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 2211, in withdraw
+    raise ValueError("Insufficient funds")
+ValueError: Insufficient funds
+rpsarena: could not refund 515151515151515102 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 2321, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: daily claim failed for 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1868, in _on_claim
+    await bank.deposit_credits(interaction.user, DAILY_CREDITS)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 2457, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: daily claim of 515151515151515101 in guild 424242424242424242 failed; keeping the day marked (before 0, now 0)
+rpsarena: could not refund 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 2644, in deposit
+    raise RuntimeError("crash after the refund")
+RuntimeError: crash after the refund
+rpsarena: payout failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1408, in _settle_match
+    await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 2694, in deposit
+    raise RuntimeError("crash after the prize")
+RuntimeError: crash after the prize
+rpsarena: payout failed for 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2676, in _pay_payouts
+    await bank.deposit_credits(member, amount)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 2737, in deposit
+    raise RuntimeError("crash after the payout")
+RuntimeError: crash after the payout
+rpsarena: could not post invitation in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 868, in _post_invite
+    message = await channel.send(embed=embed, view=view)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3222, in failing_send
+    raise RuntimeError("network down")
+RuntimeError: network down
+rpsarena: could not post the match message in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 931, in _post_match
+    message = await channel.send(embed=embed)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3222, in failing_send
+    raise RuntimeError("network down")
+RuntimeError: network down
+rpsarena: could not announce the result in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1003, in _post_result
+    message = await channel.send(
+              ^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3222, in failing_send
+    raise RuntimeError("network down")
+RuntimeError: network down
+rpsarena: could not edit the match message in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1039, in _edit_match_message
+    await message.edit(embed=self._match_embed(record, currency, text), view=view)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3246, in failing_edit
+    raise RuntimeError("network down")
+RuntimeError: network down
+rpsarena: could not edit the match message in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1039, in _edit_match_message
+    await message.edit(embed=self._match_embed(record, currency, text), view=view)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3246, in failing_edit
+    raise RuntimeError("network down")
+RuntimeError: network down
+rpsarena: payout failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1408, in _settle_match
+    await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3410, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not refund 515151515151515104 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3498, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not record the match message id in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 951, in _remember_message
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3820, in set_with_hiccup
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: payout failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1408, in _settle_match
+    await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 3882, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: payout failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1408, in _settle_match
+    await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4134, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: balance of 515151515151515101 in guild 424242424242424242 moved while the prize was pending; not paying
+rpsarena: payout failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1408, in _settle_match
+    await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4134, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not open the accept list
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1664, in _on_accept
+    await interaction.response.send_message(
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4268, in boom
+    raise FakeHTTP()
+test_failed_accept_list_send_drops_view_and_handles.<locals>.FakeHTTP: network down
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 8359, in main
+    await test()
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4344, in test_unload_between_deciding_throws_still_pays
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 589, in play_rounds
+    await throw(challenge_inter, challenger_id, challenger_pick)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 582, in throw
+    await press(view, choice, FakeInteraction(members[player_id]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 332, in press
+    await item.callback(interaction)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 179, in rock
+    await self._pick(interaction, "石头")
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 169, in _pick
+    if not self.round.pick(self.player_id, choice):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: test_unload_between_deciding_throws_still_pays.<locals>.pick_then_unload() takes 2 positional arguments but 3 were given
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 8359, in main
+    await test()
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4406, in test_recovery_before_settlement_refunds_and_pays_nothing
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")])
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 589, in play_rounds
+    await throw(challenge_inter, challenger_id, challenger_pick)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 582, in throw
+    await press(view, choice, FakeInteraction(members[player_id]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 332, in press
+    await item.callback(interaction)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 179, in rock
+    await self._pick(interaction, "石头")
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 169, in _pick
+    if not self.round.pick(self.player_id, choice):
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: test_recovery_before_settlement_refunds_and_pays_nothing.<locals>.pick_then_recover() takes 2 positional arguments but 3 were given
+rpsarena: could not refund 515151515151515102 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4441, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not refund 515151515151515102 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4631, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1243, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4747, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1234, in _charge_pair
+    await bank.withdraw_credits(ia, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4797, in withdraw
+    raise ValueError("Insufficient funds")
+ValueError: Insufficient funds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1238, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4802, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1243, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4945, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1243, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4992, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not settle the failed accept
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1243, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4992, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1260, in _charge_pair
+    if await self._reconcile(guild, match, taken=completed):
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1173, in _reconcile
+    return await self._refund_charged(guild, record, taken)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1143, in _refund_charged
+    await save()
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1084, in save
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 4999, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1243, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 5055, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not settle the failed accept
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1243, in _charge_pair
+    await self._save_match(cfg, match)
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1218, in _save_match
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 5055, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1263, in _charge_pair
+    await cfg.matches.set(stored_matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 5058, in failing_set
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: reward code CODE-ONE for rank 1 could not be DM'd to 515151515151515101 in guild 424242424242424242: '_MissingSentinel' object has no attribute 'is_set'
+rpsarena: daily claim failed for 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1868, in _on_claim
+    await bank.deposit_credits(interaction.user, DAILY_CREDITS)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 6058, in deposit
+    raise RuntimeError("save failed after the credit")
+RuntimeError: save failed after the credit
+rpsarena: daily claim failed for 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1868, in _on_claim
+    await bank.deposit_credits(interaction.user, DAILY_CREDITS)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 6080, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: daily claim of 515151515151515101 in guild 424242424242424242 failed; keeping the day marked (before 4, now 4)
+rpsarena: daily claim failed for 515151515151515101 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1868, in _on_claim
+    await bank.deposit_credits(interaction.user, DAILY_CREDITS)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 6107, in deposit
+    raise RuntimeError("save failed")
+RuntimeError: save failed
+rpsarena: daily claim of 515151515151515101 in guild 424242424242424242 failed; keeping the day marked (before 4, now 4)
+rpsarena: could not clear the delivered reward code CODE-A in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2848, in _settle_season
+    await self._drop_delivery(guild, entry, code)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 6414, in failing_drop
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: could not refund 515151515151515102 in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1145, in _refund_charged
+    await bank.deposit_credits(member, stake)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 6500, in deposit
+    raise RuntimeError("storage down")
+RuntimeError: storage down
+rpsarena: payout for 515151515151515101 in guild 424242424242424242 moved mid-payout; returning 250 to the pool
+rpsarena: withdrawal failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1248, in _charge_pair
+    await bank.withdraw_credits(ib, int(match["stake"]))
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7341, in fail_second
+    raise RuntimeError("bank down")
+RuntimeError: bank down
+rpsarena: could not close invitation 950322
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 904, in _end_invites
+    await message.edit(embed=embed, view=view)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7392, in boom_edit
+    raise RuntimeError("discord edit failed")
+RuntimeError: discord edit failed
+rpsarena: could not close invitation 950325
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 904, in _end_invites
+    await message.edit(embed=embed, view=view)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7392, in boom_edit
+    raise RuntimeError("discord edit failed")
+RuntimeError: discord edit failed
+rpsarena: could not repost the round in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 971, in _update_round
+    latest = await previous.channel.send(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7477, in fail_send
+    raise exc
+RuntimeError: send down
+rpsarena: could not repost the round in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 971, in _update_round
+    latest = await previous.channel.send(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7477, in fail_send
+    raise exc
+OSError: socket reset
+rpsarena: could not repost the round in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 970, in _update_round
+    currency = await bank.get_currency_name(guild)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7473, in fail_currency
+    raise RuntimeError("currency down")
+RuntimeError: currency down
+rpsarena: could not edit the match message in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 970, in _update_round
+    currency = await bank.get_currency_name(guild)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7473, in fail_currency
+    raise RuntimeError("currency down")
+RuntimeError: currency down
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1031, in _edit_match_message
+    currency = await bank.get_currency_name(guild)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7473, in fail_currency
+    raise RuntimeError("currency down")
+RuntimeError: currency down
+rpsarena: could not remove old round message 950493
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 987, in _update_round
+    await obsolete.delete()
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7532, in fail_delete
+    raise exc
+RuntimeError: delete down
+rpsarena: could not remove old round message 950497
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 987, in _update_round
+    await obsolete.delete()
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7532, in fail_delete
+    raise exc
+OSError: delete io
+rpsarena: could not announce the result in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1003, in _post_result
+    message = await channel.send(
+              ^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7558, in fail_send
+    raise RuntimeError("cannot post result")
+RuntimeError: cannot post result
+rpsarena: could not announce the result in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 1003, in _post_result
+    message = await channel.send(
+              ^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7586, in fail_os
+    raise OSError("network error")
+OSError: network error
+rpsarena: could not close invitations on season end in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2823, in _settle_season
+    await self._end_invites(guild, fresh, "赛季已结束")
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7615, in fail_end
+    raise RuntimeError("edit failed")
+RuntimeError: edit failed
+rpsarena: could not deliver the revenge request in guild 424242424242424242
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2426, in _revenge_clicked
+    handle = await offer["winner_interaction"].followup.send(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 7939, in explode
+    raise RuntimeError("webhook down")
+RuntimeError: webhook down
+rpsarena: revenge acceptance failed
+Traceback (most recent call last):
+  File "D:\develop\Repository\rpsarena\rpsarena\__init__.py", line 2546, in _revenge_responded
+    await cfg.matches.set(matches)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 565, in set
+    await super().set(value)
+  File "D:\develop\tools\py311-dl\py311\tools\Lib\site-packages\redbot\core\config.py", line 257, in set
+    await self._driver.set(self.identifier_data, value=value)
+  File "D:\develop\Repository\rpsarena\tests\test_rpsarena.py", line 8023, in fail_match_set
+    raise RuntimeError("disk full")
+RuntimeError: disk full
+PASS test_load_and_admin_checks
+PASS test_two_zero_sweep_settles_once
+PASS test_strong_win_gains_less_than_upset
+PASS test_two_one_settles_once_and_withdraws_one_stake
+PASS test_tie_does_not_count_and_match_continues
+PASS test_three_ties_refund_and_change_no_rating
+PASS test_decided_round_resets_tie_counter
+PASS test_timeout_win_settles_and_refund_changes_nothing
+PASS test_timeout_in_later_round_ends_match
+PASS test_replay_immediately_and_loser_can_play
+PASS test_leaderboard_order_and_own_line
+PASS test_panel_shows_vacant_then_leader
+PASS test_both_timeout_refunds
+PASS test_insufficient_balance_refused
+PASS test_self_accept_refused
+PASS test_expired_challenge_clears_and_refreshes
+PASS test_stale_expiry_keeps_newer_challenge
+PASS test_close_during_match_does_not_double_pay
+PASS test_restart_recovery_refunds_match
+PASS test_uncached_players_can_play
+PASS test_refund_reaches_player_who_left
+PASS test_stale_panel_refused
+PASS test_crashed_match_refunds
+PASS test_failed_second_withdrawal_never_credits_accepter
+PASS test_restart_clears_pending_challenge
+PASS test_crash_before_withdrawal_creates_nothing
+PASS test_crash_after_payout_never_pays_twice
+PASS test_crash_between_verdict_and_payout_pays_winner_once
+PASS test_moved_winner_balance_still_gets_prize
+PASS test_failed_refund_retries_only_the_unpaid_player
+PASS test_decided_match_is_never_refunded
+PASS test_payout_failure_pays_on_next_load
+PASS test_close_refunds_live_match_whose_balance_moved
+PASS test_unload_disables_panel_buttons
+PASS test_challenge_opens_stake_modal
+PASS test_modal_rejects_bad_stakes
+PASS test_out_of_range_pending_cannot_be_accepted
+PASS test_acceptor_cannot_afford_same_stake
+PASS test_r1_deadline_starts_before_first_view
+PASS test_r2_throw_views_only_via_followup
+PASS test_r4_failed_refund_says_so_and_refreshes
+PASS test_challenge_and_accept_guards_during_match
+PASS test_challenge_twice_refused
+PASS test_throw_view_rejects_non_player
+PASS test_open_creates_panel_and_refuses_while_unsettled
+PASS test_cog_load_sets_season_end_for_old_panel
+PASS test_stake_of_6_gives_prize_10_and_fee_2
+PASS test_crash_after_verdict_pays_prize_without_second_fee
+PASS test_currency_name_appears_in_texts
+PASS test_season_pays_prizes_in_rank_order_and_carries_pool
+PASS test_season_with_fewer_players_pays_existing_ranks
+PASS test_season_crash_mid_payout_retries_only_unpaid
+PASS test_season_does_not_pay_a_moved_balance
+PASS test_old_season_ratings_do_not_count
+PASS test_season_code_is_dmed_to_the_right_player
+PASS test_season_failed_dm_posts_notice_without_code
+PASS test_match_in_progress_delays_settlement
+PASS test_settle_command_refuses_live_match
+PASS test_code_command_appends_duplicates_and_clears
+PASS test_second_match_failed_withdrawal_refunds_only_challenger
+PASS test_cog_instances_share_guild_lock
+PASS test_two_instances_serialize_settlement
+PASS test_unload_leaves_inflight_match_for_recovery
+PASS test_close_cancelled_match_settles_nothing
+PASS test_modal_submit_without_message_uses_captured_panel
+PASS test_daily_claim_once_per_beijing_day
+PASS test_daily_claim_stale_panel_and_cap
+PASS test_daily_claim_deposit_failure_keeps_the_day
+PASS test_daily_claim_uses_currency_name
+PASS test_daily_claim_takes_one_allowance_under_contention
+PASS test_daily_claim_survives_match_settlement
+PASS test_daily_claim_global_bank_pays_a_user_once
+PASS test_accept_refused_after_season_end
+PASS test_refund_intent_pays_once_after_crash
+PASS test_refund_moved_balance_pays_nothing_and_logs
+PASS test_prize_intent_pays_once_after_crash
+PASS test_prize_moved_balance_pays_nothing_and_logs
+PASS test_season_payout_intent_pays_once_after_crash
+PASS test_payout_blocked_by_cap_returns_to_pool
+PASS test_already_paid_payout_still_dms_its_code
+PASS test_accept_unload_abort_refunds_the_stakes
+PASS test_old_season_rating_starts_from_zero
+PASS test_modal_rejects_superscript_digit
+PASS test_delivered_code_is_single_use
+PASS test_public_result_hides_throws
+PASS test_two_matches_run_and_settle_independently
+PASS test_one_challenge_and_one_match_per_player
+PASS test_accept_select_lists_other_challenges
+PASS test_public_match_message_updates_per_round
+PASS test_public_message_failure_does_not_affect_stakes
+PASS test_close_two_matches_refunds_each_once
+PASS test_reload_mid_two_matches_recovers_both
+PASS test_panel_description_counts
+PASS test_settlement_is_idempotent_per_match_token
+PASS test_failed_payout_recovery_rewrites_public_message
+PASS test_verdict_crash_recovery_rewrites_public_message
+PASS test_load_clears_pending_and_refreshes_panel
+PASS test_refused_close_refreshes_panel
+PASS test_unload_during_defer_posts_no_match_message
+PASS test_unload_before_throw_prompts_stops_match
+PASS test_reload_during_locked_accept_leaves_no_stale_challenge
+PASS test_challenge_after_unload_adds_nothing
+PASS test_expiry_of_removed_challenge_drops_its_interaction
+PASS test_out_of_range_accept_drops_its_interaction
+PASS test_accepter_own_challenge_is_forgotten_when_match_starts
+PASS test_select_after_unload_changes_nothing
+PASS test_failed_message_id_write_still_edits_final_text
+PASS test_max_balance_refusal_keeps_both_challenges
+PASS test_second_settle_call_moves_no_fee
+PASS test_accept_select_presser_via_scheduled_task
+PASS test_accept_select_non_presser_refused
+PASS test_accept_select_via_view_store
+PASS test_accept_view_opened_before_match_refuses_busy_player
+PASS test_reload_during_record_write_leaves_no_orphan
+PASS test_load_recovery_sees_record_written_after_snapshot
+PASS test_unpaid_verdict_keeps_failure_note
+PASS test_post_after_reload_gets_restart_text
+PASS test_post_after_close_gets_cancel_text
+PASS test_failed_accept_list_send_drops_view_and_handles
+PASS test_close_stops_live_throw_views
+FAIL test_unload_between_deciding_throws_still_pays
+FAIL test_recovery_before_settlement_refunds_and_pays_nothing
+PASS test_close_during_post_with_failed_refund_keeps_record
+PASS test_unload_after_timeout_win_still_pays
+PASS test_recovery_before_timeout_settlement_refunds_and_pays_nothing
+PASS test_early_deadline_timer_still_pays_timeout_win
+PASS test_late_post_exit_stops_unsent_views
+PASS test_crash_after_first_withdrawal_refunds_once
+PASS test_crash_after_second_withdrawal_refunds_both_once
+PASS test_close_after_first_withdrawal_refunds_once
+PASS test_close_after_second_withdrawal_refunds_both_once
+PASS test_failed_intent_write_after_withdrawal_refunds_and_replies
+PASS test_intent_without_withdrawal_refunds_nothing
+PASS test_failed_withdrawal_and_reset_refunds_nothing
+PASS test_moved_balance_refund_still_works
+PASS test_crash_before_withdrawal_intent_only
+PASS test_mint_replay_refused
+PASS test_failed_outcome_write_refunds_and_replies
+PASS test_reconcile_save_failure_still_replies_and_refunds_once
+PASS test_record_removal_failure_still_replies_and_refunds_once
+PASS test_reload_in_first_outcome_window
+PASS test_reload_in_second_outcome_window
+PASS test_confirmed_stakes_refund_whatever_the_balance
+PASS test_floored_loser_stays_at_zero
+PASS test_new_member_starts_at_zero
+PASS test_tier_boundaries
+PASS test_standings_tiebreak_by_losses
+PASS test_panel_lists_open_challenges
+PASS test_panel_field_disappears_when_last_taken
+PASS test_relief_only_below_minimum_once_per_day
+PASS test_relief_two_presses_at_once_pay_once
+PASS test_panel_story_register_amount_and_currency
+PASS test_wait_default_expires_after_one_unit
+PASS test_wait_three_units_survives_two_and_expires_after_third
+PASS test_modal_rejects_bad_waits
+PASS test_panel_line_carries_the_wait_end_time
+PASS test_long_wait_can_be_accepted_and_view_timeout_is_unchanged
+PASS test_season_settlement_clears_waiting_challenges
+PASS test_season_code_queue_hands_out_and_keeps_rest
+PASS test_code_removed_by_value_not_head
+PASS test_season_dm_recovery_sends_the_same_code_once
+PASS test_loser_below_delta_loses_only_its_rating
+PASS test_panel_pending_list_built_from_real_challenges
+PASS test_command_registration_and_options
+PASS test_group_alone_prefix_hint
+PASS test_slash_leaderboard_and_claim
+PASS test_slash_challenge_accept_and_cancel
+PASS test_slash_record_command
+PASS test_admin_commands_slash_and_prefix
+PASS test_prefix_member_commands_only_hint
+PASS test_admin_gate_and_pipeline
+PASS test_stale_stake_modal_after_reopen
+PASS test_closed_ladder_refuses_member_commands
+PASS test_relief_deposit_after_credit_keeps_the_day
+PASS test_relief_deposit_before_credit_keeps_the_day
+PASS test_relief_transfer_after_failed_save_keeps_the_day
+PASS test_relief_unconfirmed_result_keeps_the_day
+PASS test_code_crash_after_deposit_before_dm
+PASS test_code_crash_after_dm_before_bookkeeping
+PASS test_settlement_while_delivering_is_refused
+PASS test_settlement_started_while_locked_sends_no_second_dm
+PASS test_code_failed_bookkeeping_write_continues
+PASS test_paid_entry_is_not_deposited_again
+PASS test_slash_close_answers_and_refunds
+PASS test_slash_close_refusal_answers_once
+PASS test_slash_commands_defer_once
+PASS test_slash_open_defers_public_and_posts_panel
+PASS test_slash_challenge_modal_and_accept_defer_behavior
+PASS test_prefix_commands_never_defer
+PASS test_command_pipeline
+PASS test_accept_command_view_store_start
+PASS test_coded_entry_moved_balance_returns_to_pool
+PASS test_coded_entry_cap_returns_to_pool
+PASS test_revenge_popups_and_accept_starts_new_match
+PASS test_revenge_decline_notifies_loser
+PASS test_revenge_timeout_notifies_loser
+PASS test_revenge_button_needs_loser_balance
+PASS test_revenge_offer_freezes_normal_play_until_resolved
+PASS test_match_and_pending_caps_refuse
+PASS test_ttl_deletes_cards_and_ephemerals_but_not_panel
+PASS test_ttl_zero_keeps_everything
+PASS test_ttl_command_sets_and_reports
+PASS test_public_invite_lifecycle_accept_and_cancel
+PASS test_public_invite_lifecycle_expire_reopen_close_season_reload
+PASS test_invite_accept_money_refund_and_concurrency
+PASS test_accept_invite_edit_failure_does_not_strand_match
+PASS test_round_repost_after_50_messages_and_failure_paths
+PASS test_post_result_failure_falls_back_to_match_card
+PASS test_season_settlement_delivers_codes_when_end_invites_fails
+PASS test_next_challenge_button_refused_when_closed_or_reloaded
+PASS test_on_stake_modal_edits_original_response_no_thinking_ghost
+PASS test_stale_dialog_cannot_touch_new_offer
+PASS test_revenge_click_refusals
+PASS test_revenge_busy_guild_scope_and_normal_paths
+PASS test_popup_send_failure_degrades
+PASS test_refund_match_sends_no_popups
+PASS test_close_clears_offers_and_dialog
+PASS test_double_accept_is_refused
+PASS test_zombie_offer_cleared_when_storage_fails
+PASS test_ttl_floor_and_clamp
+PASS test_invite_survives_pending_then_ttl
+PASS test_popup_buttons_grey_after_reload
+
+220 passed, 2 failed
