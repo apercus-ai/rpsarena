@@ -317,6 +317,29 @@ async def press(view, label, interaction):
     return True
 
 
+async def choose(inter, label, view=None):
+    """Press 选择游戏 and pick one option of the game menu."""
+    import rpsarena
+
+    view = view or panel_view()
+    await press(view, "选择游戏", inter)
+    menu = next(
+        (
+            entry["view"]
+            for entry in reversed(inter.outbox)
+            if isinstance(entry.get("view"), rpsarena.GameMenuView)
+        ),
+        None,
+    )
+    assert menu is not None, f"no game menu; outbox={inter.outbox!r}"
+    select = menu.children[0]
+    option = next((item for item in select.options if item.label == label), None)
+    assert option is not None, f"menu option {label!r} not found"
+    select._values = [option.value]
+    await select.callback(inter)
+    return menu
+
+
 def texts(interaction):
     return [entry.get("content") or "" for entry in interaction.outbox]
 
@@ -410,6 +433,7 @@ async def reset(*, balances=None, **overrides):
         "season_end": 0,
         "payouts": [],
         "codes": {},
+        "bridge_tables": {},
     }
     values.update(overrides)
     cfg = cog.config.guild(guild)
@@ -428,6 +452,7 @@ async def reset(*, balances=None, **overrides):
         await mcfg.losses.set(0)
         await mcfg.season.set(0)
         await mcfg.claim_day.set(0)
+        await mcfg.games.set(0)
 
     await bank.set_currency_name("credits", guild)
     if default_max_balance is not None:
@@ -504,7 +529,7 @@ def unpatch_guild_lookup():
 
 async def press_challenge(player_id):
     inter = FakeInteraction(members[player_id])
-    await press(panel_view(), "挑战", inter)
+    await choose(inter, "猜拳挑战")
     return inter
 
 
@@ -531,13 +556,13 @@ async def challenge(player_id, stake=10, wait=None):
 
 async def claim(player_id):
     inter = FakeInteraction(members[player_id])
-    await press(panel_view(), "领取", inter)
+    await press(panel_view(), "每日领取", inter)
     return inter
 
 
 async def press_accept(player_id):
     inter = FakeInteraction(members[player_id])
-    await press(panel_view(), "应战", inter)
+    await choose(inter, "猜拳应战")
     return inter
 
 
@@ -660,11 +685,15 @@ async def test_load_and_admin_checks():
     assert bot.get_cog("RPSArena") is cog
     member_group = bot.get_command("猜拳天梯")
     admin_group = bot.get_command("rpsarena")
+    bridge_group = bot.get_command("断桥")
     assert isinstance(member_group, commands.HybridGroup)
     assert isinstance(admin_group, commands.HybridGroup)
+    assert isinstance(bridge_group, commands.HybridGroup)
     assert member_group is not None and admin_group is not None
     for name in ("排行榜", "我的战绩", "每日领取", "挑战", "应战", "取消挑战"):
         assert member_group.get_command(name) is not None
+    for name in ("开桌", "加入", "离桌", "开始", "取消"):
+        assert bridge_group.get_command(name) is not None
     admin_cmds = [
         admin_group.get_command(name)
         for name in ("开启", "关闭", "结算赛季", "兑换码")
@@ -975,13 +1004,13 @@ async def test_leaderboard_order_and_own_line():
     inter = FakeInteraction(members[ALICE])
     await press(panel_view(), "排行榜", inter)
     content = texts(inter)[-1]
-    assert f"1. <@{CAROL}> — 17 分 青铜（1 胜 0 负）" in content
-    assert f"2. <@{BOB}> — 0 分 青铜（1 胜 1 负）" in content
-    assert f"3. <@{ALICE}> — 0 分 青铜（0 胜 1 负）" in content
-    assert content.index(f"<@{CAROL}>") < content.index(f"<@{BOB}>") < content.index(
-        f"<@{ALICE}>"
+    assert f"1. <@{CAROL}> — 17 分 青铜（1 局 1 胜 0 负）" in content
+    assert f"2. <@{ALICE}> — 0 分 青铜（1 局 0 胜 1 负）" in content
+    assert f"3. <@{BOB}> — 0 分 青铜（2 局 1 胜 1 负）" in content
+    assert content.index(f"<@{CAROL}>") < content.index(f"<@{ALICE}>") < content.index(
+        f"<@{BOB}>"
     )
-    assert f"你的排名：3. <@{ALICE}> — 0 分 青铜（0 胜 1 负）" in content
+    assert f"你的排名：2. <@{ALICE}> — 0 分 青铜（1 局 0 胜 1 负）" in content
     assert inter.outbox[-1]["ephemeral"] is True
 
     inter = FakeInteraction(members[DAVE])
@@ -1007,7 +1036,7 @@ async def test_panel_shows_vacant_then_leader():
     )
     assert panel_message.embed.description == panel_description()
     labels = [getattr(button, "label", None) for button in panel_message.view.children]
-    assert labels == ["挑战", "应战", "领取", "排行榜"]
+    assert labels == ["选择游戏", "排行榜", "每日领取"]
 
     challenge_inter = await challenge(ALICE)
     assert panel_message.embed.description == panel_description()
@@ -1076,7 +1105,7 @@ async def test_self_accept_refused():
     await reset()
     await challenge(ALICE)
     inter = FakeInteraction(members[ALICE])
-    await press(panel_view(), "应战", inter)
+    await choose(inter, "猜拳应战")
     data = await state()
     token, record = await single_pending()
     assert record["challenger_id"] == ALICE
@@ -1212,11 +1241,62 @@ async def test_refund_reaches_player_who_left():
 
 
 async def test_stale_panel_refused():
+    import rpsarena
+
     await reset()
     inter = FakeInteraction(members[ALICE])
     inter.message = FakeMessage(MESSAGE_ID + 1)
-    await press(panel_view(), "挑战", inter)
+    await press(panel_view(), "选择游戏", inter)
     assert (await state())["pending"] == {}
+    assert any("已失效" in text for text in texts(inter))
+    assert not any(
+        isinstance(entry.get("view"), rpsarena.GameMenuView) for entry in inter.outbox
+    )
+    assert not any(entry["via"] == "response_modal" for entry in inter.outbox)
+
+
+async def test_game_menu_opens_ephemeral_with_options():
+    import rpsarena
+
+    await reset()
+    inter = FakeInteraction(members[ALICE])
+    await press(panel_view(), "选择游戏", inter)
+    entry = next(entry for entry in inter.outbox if entry.get("view") is not None)
+    assert entry["via"] == "response"
+    assert entry["ephemeral"] is True
+    view = entry["view"]
+    assert isinstance(view, rpsarena.GameMenuView)
+    assert view.panel_id == MESSAGE_ID
+    select = view.children[0]
+    assert [option.label for option in select.options] == [
+        "猜拳挑战",
+        "猜拳应战",
+        "断桥开桌",
+        "断桥加入",
+        "断桥离桌",
+        "断桥开始",
+        "断桥取消",
+    ]
+    assert view in cog._temp_views
+
+
+async def test_stale_game_menu_refused():
+    import rpsarena
+
+    await reset()
+    inter = FakeInteraction(members[ALICE])
+    await press(panel_view(), "选择游戏", inter)
+    menu = next(
+        entry["view"]
+        for entry in inter.outbox
+        if isinstance(entry.get("view"), rpsarena.GameMenuView)
+    )
+    await cog.config.guild(guild).message_id.set(MESSAGE_ID + 1)
+    select = menu.children[0]
+    select._values = ["rps_challenge"]
+    await select.callback(inter)
+    assert (await state())["pending"] == {}
+    assert await balance(ALICE) == 1000
     assert any("已失效" in text for text in texts(inter))
     assert not any(entry["via"] == "response_modal" for entry in inter.outbox)
 
@@ -1601,7 +1681,7 @@ async def test_challenge_and_accept_guards_during_match():
     assert not any(entry["via"] == "response_modal" for entry in inter.outbox)
 
     inter = FakeInteraction(members[BOB])
-    await press(panel_view(), "应战", inter)
+    await choose(inter, "猜拳应战")
     assert any("你已有对局正在进行" in text for text in texts(inter))
     assert (await state())["matches"] != {}
 
@@ -1703,6 +1783,33 @@ async def test_cog_load_sets_season_end_for_old_panel():
     finally:
         unpatch_guild_lookup()
     assert (await state())["season_end"] > time.time()
+
+
+async def test_ready_refresh_switches_panel_to_three_buttons():
+    # A clean panel in a guild that is not cached yet is refreshed once the
+    # gateway is ready, so the old four-button layout is replaced.
+    import rpsarena
+
+    await reset()
+    panel_message.view = None
+    fresh = rpsarena.RPSArena(bot)
+    bot.get_guild = lambda guild_id: None
+
+    async def ready_now():
+        return None
+
+    bot.wait_until_ready = ready_now
+    try:
+        await fresh.cog_load()
+        assert panel_message.view is None
+        patch_guild_lookup()
+        await asyncio.wait_for(fresh._recovery_task, 5)
+    finally:
+        unpatch_guild_lookup()
+        del bot.wait_until_ready
+        fresh.cog_unload()
+    labels = [getattr(button, "label", None) for button in panel_message.view.children]
+    assert labels == ["选择游戏", "排行榜", "每日领取"]
 
 
 async def test_stake_of_6_gives_prize_10_and_fee_2():
@@ -1959,6 +2066,11 @@ async def test_old_season_ratings_do_not_count():
     assert await member_conf(BOB).season() == 1
     rows = rpsarena._standings(await cog.config.all_members(guild), 1)
     assert [row[0] for row in rows] == [ALICE, BOB]
+    assert [row[4] for row in rows] == [1, 1]
+    assert await member_conf(ALICE).wins() == 1
+    assert await member_conf(ALICE).losses() == 0
+    assert await member_conf(BOB).wins() == 0
+    assert await member_conf(BOB).losses() == 1
 
 
 async def test_season_code_is_dmed_to_the_right_player():
@@ -2152,7 +2264,7 @@ async def test_second_match_failed_withdrawal_refunds_only_challenger():
     press_inter = FakeInteraction(carol2)
     press_inter.channel = channel2
     press_inter.message = panel2
-    await press(panel_view(), "挑战", press_inter)
+    await choose(press_inter, "猜拳挑战")
     modal = next(
         entry["modal"] for entry in press_inter.outbox if entry["via"] == "response_modal"
     )
@@ -2402,7 +2514,7 @@ async def test_daily_claim_stale_panel_and_cap():
     await reset()
     inter = FakeInteraction(members[ALICE])
     inter.message = FakeMessage(MESSAGE_ID + 1)
-    await press(panel_view(), "领取", inter)
+    await press(panel_view(), "每日领取", inter)
     assert await balance(ALICE) == 1000
     assert any("已失效" in text for text in texts(inter))
 
@@ -2444,7 +2556,7 @@ async def test_daily_claim_uses_currency_name():
         "余额低于 5 桃贝 时可领 200 桃贝（每天 00:00 北京时间刷新）"
     )
     labels = [getattr(button, "label", None) for button in panel_message.view.children]
-    assert "领取" in labels
+    assert "每日领取" in labels
     inter = await claim(ALICE)
     assert await balance(ALICE) == 200
     assert any(
@@ -2557,7 +2669,7 @@ async def test_daily_claim_global_bank_pays_a_user_once():
         inter2 = FakeInteraction(alice2)
         inter2.channel = channel2
         inter2.message = panel2
-        await press(panel_view(), "领取", inter2)
+        await press(panel_view(), "每日领取", inter2)
         assert await balance(ALICE) == 200
         assert any("今天已经领过了" in text for text in texts(inter2))
     finally:
@@ -2993,7 +3105,7 @@ async def test_one_challenge_and_one_match_per_player():
 
     # BOB cannot join a second match through CAROL's challenge.
     inter = FakeInteraction(members[BOB])
-    await press(panel_view(), "应战", inter)
+    await choose(inter, "猜拳应战")
     assert any("你已有对局正在进行" in text for text in texts(inter))
     assert len(await match_records()) == 1
 
@@ -3635,7 +3747,7 @@ async def test_reload_during_locked_accept_leaves_no_stale_challenge():
 
     # CAROL is not told she already has a waiting challenge on the new instance.
     press_inter = FakeInteraction(members[CAROL])
-    await press(rpsarena.ArenaView(fresh), "挑战", press_inter)
+    await choose(press_inter, "猜拳挑战", view=rpsarena.ArenaView(fresh))
     modal = next(
         (entry["modal"] for entry in press_inter.outbox if entry["via"] == "response_modal"),
         None,
@@ -4025,7 +4137,7 @@ async def test_reload_during_record_write_leaves_no_orphan():
     assert await balance(BOB) == 1000
     # Both players are free again on the reloaded instance.
     inter = FakeInteraction(members[ALICE])
-    await press(rpsarena.ArenaView(fresh), "挑战", inter)
+    await choose(inter, "猜拳挑战", view=rpsarena.ArenaView(fresh))
     modal = next(
         (entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"),
         None,
@@ -4212,16 +4324,28 @@ async def test_post_after_close_gets_cancel_text():
 
 async def test_failed_accept_list_send_drops_view_and_handles():
     # N4: a list that never opened is not tracked, and early returns drop stale handles.
+    import rpsarena
+
     await reset()
     await challenge(ALICE)
     before = len(cog._accept_views)
     inter = FakeInteraction(members[BOB])
+    await press(panel_view(), "选择游戏", inter)
+    menu = next(
+        entry["view"]
+        for entry in inter.outbox
+        if isinstance(entry.get("view"), rpsarena.GameMenuView)
+    )
+    select = menu.children[0]
+    select._values = ["rps_accept"]
 
     class FakeHTTP(discord.HTTPException):
         def __init__(self):
             discord.DiscordException.__init__(self, "network down")
 
-    real_send_message = inter.response.send_message
+    accept_inter = FakeInteraction(members[BOB])
+    accept_inter.message = None
+    real_send_message = accept_inter.response.send_message
     calls = []
 
     async def boom(*args, **kwargs):
@@ -4230,10 +4354,10 @@ async def test_failed_accept_list_send_drops_view_and_handles():
             raise FakeHTTP()
         return await real_send_message(*args, **kwargs)
 
-    inter.response.send_message = boom
-    await press(panel_view(), "应战", inter)
+    accept_inter.response.send_message = boom
+    await select.callback(accept_inter)
     assert len(cog._accept_views) == before
-    assert any("无法打开应战列表" in text for text in texts(inter))
+    assert any("无法打开应战列表" in text for text in texts(accept_inter))
 
     cog._match_messages["gone"] = FakeMessage(1)
     await cog._cancel_match(guild, {"token": "gone"}, "对局异常")
@@ -5121,6 +5245,35 @@ async def test_confirmed_stakes_refund_whatever_the_balance():
         cog._round_views.clear()
 
 
+async def test_bridge_refund_only_selected_seat():
+    # A bridge seat refund touches only the requested seat and leaves matches alone.
+    import rpsarena
+
+    await reset(balances={ALICE: 980, BOB: 980, CAROL: 980})
+    record = {
+        "token": "bridge-seat",
+        "stake": rpsarena.BRIDGE_TICKET,
+        "players": [ALICE, BOB, CAROL],
+        "before": [980, 980, 980],
+        "charged": [True, True, True],
+        "taking": [False, False, False],
+    }
+    cfg = cog.config.guild(guild)
+    await cfg.bridge_tables.set({record["token"]: record})
+    async with cog._lock(guild):
+        assert await cog._refund_charged(
+            guild, record, store="bridge_tables", only=[1]
+        ) is True
+    assert await balance(ALICE) == 980
+    assert await balance(BOB) == 1000
+    assert await balance(CAROL) == 980
+    stored = (await state())["bridge_tables"][record["token"]]
+    assert stored["charged"] == [True, False, True]
+    assert stored["taking"] == [False, False, False]
+    assert stored["refunding"] == [False, False, False]
+    assert (await state())["matches"] == {}
+
+
 async def test_floored_loser_stays_at_zero():
     # A first loss at 0 leaves the loser there; the winner gains 16 and the text says 0.
     await reset()
@@ -5165,9 +5318,9 @@ async def test_standings_tiebreak_by_losses():
     import rpsarena
 
     data = {
-        str(ALICE): {"rating": 0, "wins": 2, "losses": 1, "season": 0},
-        str(BOB): {"rating": 0, "wins": 2, "losses": 3, "season": 0},
-        str(CAROL): {"rating": 0, "wins": 2, "losses": 1, "season": 0},
+        str(ALICE): {"rating": 0, "wins": 2, "losses": 1, "season": 0, "games": 4},
+        str(BOB): {"rating": 0, "wins": 2, "losses": 3, "season": 0, "games": 4},
+        str(CAROL): {"rating": 0, "wins": 2, "losses": 1, "season": 0, "games": 4},
     }
     rows = rpsarena._standings(data, 0)
     assert [row[0] for row in rows] == [ALICE, CAROL, BOB]
@@ -5677,15 +5830,24 @@ def pipeline_ctx(member, command, text):
 async def test_command_registration_and_options():
     member_group = bot.get_command("猜拳天梯")
     admin_group = bot.get_command("rpsarena")
+    bridge_group = bot.get_command("断桥")
     assert isinstance(member_group, commands.HybridGroup)
     assert isinstance(admin_group, commands.HybridGroup)
+    assert isinstance(bridge_group, commands.HybridGroup)
     assert member_group.name == "猜拳天梯"
     assert admin_group.name == "猜拳天梯管理"
+    assert bridge_group.name == "断桥"
     assert member_group.app_command.guild_only is True
     assert admin_group.app_command.guild_only is True
+    assert bridge_group.app_command.guild_only is True
     assert admin_group.app_command.default_permissions.manage_guild is True
     for name in ("排行榜", "我的战绩", "每日领取", "挑战", "应战", "取消挑战"):
         cmd = member_group.get_command(name)
+        assert cmd is not None, name
+        assert cmd.app_command.name == name
+        assert cmd.app_command.description != "…"
+    for name in ("开桌", "加入", "离桌", "开始", "取消"):
+        cmd = bridge_group.get_command(name)
         assert cmd is not None, name
         assert cmd.app_command.name == name
         assert cmd.app_command.description != "…"
@@ -5695,10 +5857,20 @@ async def test_command_registration_and_options():
         assert cmd.app_command.name == name
         assert cmd.app_command.description.endswith("（管理员）。")
         assert cmd.requires.privilege_level is commands.PrivilegeLevel.ADMIN
-    for cmd in [member_group, admin_group] + list(member_group.commands) + list(
-        admin_group.commands
-    ):
+    for cmd in [member_group, admin_group, bridge_group] + list(
+        member_group.commands
+    ) + list(admin_group.commands) + list(bridge_group.commands):
         assert not any("A" <= char <= "Z" for char in cmd.name), cmd.name
+    bridge_params = {
+        param.name: param
+        for param in bridge_group.get_command("开桌").app_command.parameters
+    }
+    assert bridge_params["等待"].display_name == "等待"
+    assert bridge_params["等待"].description == "等待加入的分钟数（1 到 5）"
+    assert bridge_params["等待"].required is False
+    assert bridge_params["等待"].default == 2
+    assert bridge_params["等待"].min_value == 1
+    assert bridge_params["等待"].max_value == 5
     code_cmd = admin_group.get_command("兑换码")
     params = {param.name: param for param in code_cmd.app_command.parameters}
     assert params["rank"].display_name == "名次"
@@ -5723,6 +5895,11 @@ async def test_group_alone_prefix_hint():
     assert len(ctx.sent) == 1
     assert "开启" in ctx.sent[0].content
     assert "兑换码" in ctx.sent[0].content
+    ctx = prefix_ctx(ALICE)
+    await bot.get_command("断桥").callback(cog, ctx)
+    assert len(ctx.sent) == 1
+    assert "开桌" in ctx.sent[0].content
+    assert "取消" in ctx.sent[0].content
 
 
 async def test_slash_leaderboard_and_claim():
@@ -5825,7 +6002,7 @@ async def test_slash_record_command():
     ctx, inter = slash_ctx(ALICE)
     await group.get_command("我的战绩").callback(cog, ctx)
     text = next(entry["content"] for entry in inter.outbox if entry["via"] == "followup")
-    assert "本赛季积分 0 分（青铜），0 胜 0 负。" in text
+    assert "本赛季积分 0 分（青铜），0 局 0 胜 0 负。" in text
     assert "今日救济金：未领取。" in text
     assert inter.outbox[-1]["ephemeral"] is True
 
@@ -5837,7 +6014,7 @@ async def test_slash_record_command():
     ctx, inter = slash_ctx(ALICE)
     await group.get_command("我的战绩").callback(cog, ctx)
     text = next(entry["content"] for entry in inter.outbox if entry["via"] == "followup")
-    assert "本赛季积分 120 分（黄金），8 胜 3 负。" in text
+    assert "本赛季积分 120 分（黄金），11 局 8 胜 3 负。" in text
     assert "今日救济金：已领取。" in text
 
 
@@ -5853,7 +6030,7 @@ async def test_admin_commands_slash_and_prefix():
     panel = ctx.sent[-1]
     challenge_inter = FakeInteraction(members[ALICE])
     challenge_inter.message = panel
-    await press(panel_view(), "挑战", challenge_inter)
+    await choose(challenge_inter, "猜拳挑战")
     modal = next(
         entry["modal"] for entry in challenge_inter.outbox if entry["via"] == "response_modal"
     )
@@ -5863,7 +6040,7 @@ async def test_admin_commands_slash_and_prefix():
     await modal.on_submit(submit)
     accept_press = FakeInteraction(members[BOB])
     accept_press.message = panel
-    await press(panel_view(), "应战", accept_press)
+    await choose(accept_press, "猜拳应战")
     select = accept_view(accept_press).children[0]
     select._values = [next(iter((await state())["pending"]))]
     accept_inter = FakeInteraction(members[BOB])
@@ -5907,6 +6084,16 @@ async def test_prefix_member_commands_only_hint():
         data = await state()
         assert data["pending"] == {}
         assert data["matches"] == {}
+        assert await balance(ALICE) == 1000
+    bridge = bot.get_command("断桥")
+    for name in ("开桌", "加入", "离桌", "开始", "取消"):
+        ctx = prefix_ctx(ALICE)
+        await bridge.get_command(name).callback(cog, ctx)
+        assert [message.content for message in ctx.sent] == [
+            "请使用斜杠命令，或点击面板上的按钮。"
+        ]
+        data = await state()
+        assert data["bridge_tables"] == {}
         assert await balance(ALICE) == 1000
 
 
@@ -5967,6 +6154,19 @@ async def test_closed_ladder_refuses_member_commands():
         assert any("天梯尚未开启" in text for text in texts(inter)), name
         assert (await state())["pending"] == {}
         assert (await state())["matches"] == {}
+        assert await balance(ALICE) == 1000
+    bridge = bot.get_command("断桥")
+    for name, expected in (
+        ("开桌", "天梯尚未开启"),
+        ("加入", "天梯尚未开启"),
+        ("离桌", "断桥桌已失效"),
+        ("开始", "断桥桌已失效"),
+        ("取消", "断桥桌已失效"),
+    ):
+        ctx, inter = slash_ctx(ALICE)
+        await bridge.get_command(name).callback(cog, ctx)
+        assert any(expected in text for text in texts(inter)), name
+        assert (await state())["bridge_tables"] == {}
         assert await balance(ALICE) == 1000
 
 
@@ -6457,6 +6657,7 @@ async def test_slash_close_refusal_answers_once():
 async def test_slash_commands_defer_once():
     group = bot.get_command("猜拳天梯")
     admin = bot.get_command("rpsarena")
+    bridge = bot.get_command("断桥")
     cases = (
         ("关闭", admin, {}, "天梯已关闭"),
         ("结算赛季", admin, {"season_end": int(time.time()) - 1}, "本赛季已结算"),
@@ -6465,6 +6666,10 @@ async def test_slash_commands_defer_once():
         ("排行榜", group, {}, "你还没有战绩"),
         ("我的战绩", group, {}, "本赛季积分"),
         ("取消挑战", group, {}, "你没有等待应战的挑战"),
+        ("加入", bridge, {}, "当前没有断桥桌"),
+        ("离桌", bridge, {}, "断桥桌已失效"),
+        ("开始", bridge, {}, "断桥桌已失效"),
+        ("取消", bridge, {}, "断桥桌已失效"),
     )
     for name, owner, overrides, expected in cases:
         await reset(**overrides)
@@ -6495,7 +6700,7 @@ async def test_slash_open_defers_public_and_posts_panel():
     assert entry["embed"] is not None
     assert entry["view"] is not None
     labels = [getattr(button, "label", None) for button in entry["view"].children]
-    assert labels == ["挑战", "应战", "领取", "排行榜"]
+    assert labels == ["选择游戏", "排行榜", "每日领取"]
     assert entry["ephemeral"] is False
 
 
@@ -6556,6 +6761,7 @@ async def test_slash_challenge_modal_and_accept_defer_behavior():
 async def test_prefix_commands_never_defer():
     group = bot.get_command("猜拳天梯")
     admin = bot.get_command("rpsarena")
+    bridge = bot.get_command("断桥")
     cases = (
         ("开启", admin, "panel"),
         ("关闭", admin, "天梯已关闭"),
@@ -6567,6 +6773,11 @@ async def test_prefix_commands_never_defer():
         ("挑战", group, "请使用斜杠命令"),
         ("应战", group, "请使用斜杠命令"),
         ("取消挑战", group, "你没有等待应战的挑战"),
+        ("开桌", bridge, "请使用斜杠命令"),
+        ("加入", bridge, "请使用斜杠命令"),
+        ("离桌", bridge, "请使用斜杠命令"),
+        ("开始", bridge, "请使用斜杠命令"),
+        ("取消", bridge, "请使用斜杠命令"),
     )
     for name, owner, expected in cases:
         await reset()
@@ -7433,6 +7644,8 @@ TESTS = (
     test_uncached_players_can_play,
     test_refund_reaches_player_who_left,
     test_stale_panel_refused,
+    test_game_menu_opens_ephemeral_with_options,
+    test_stale_game_menu_refused,
     test_crashed_match_refunds,
     test_failed_second_withdrawal_never_credits_accepter,
     test_restart_clears_pending_challenge,
@@ -7457,6 +7670,7 @@ TESTS = (
     test_throw_view_rejects_non_player,
     test_open_creates_panel_and_refuses_while_unsettled,
     test_cog_load_sets_season_end_for_old_panel,
+    test_ready_refresh_switches_panel_to_three_buttons,
     test_stake_of_6_gives_prize_10_and_fee_2,
     test_crash_after_verdict_pays_prize_without_second_fee,
     test_currency_name_appears_in_texts,
@@ -7554,6 +7768,7 @@ TESTS = (
     test_reload_in_first_outcome_window,
     test_reload_in_second_outcome_window,
     test_confirmed_stakes_refund_whatever_the_balance,
+    test_bridge_refund_only_selected_seat,
     test_floored_loser_stays_at_zero,
     test_new_member_starts_at_zero,
     test_tier_boundaries,
