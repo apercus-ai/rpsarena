@@ -7,6 +7,8 @@ import logging
 import secrets
 import time
 import types
+import weakref
+from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Tuple
 
 import discord
@@ -144,7 +146,24 @@ def _bank_member(guild: discord.Guild, user_id: int):
     )
 
 
+def _minority_live(data: dict) -> bool:
+    # A pending payment cannot change the verdict or the pool contribution.
+    return any(not t.get("decided") and not t.get("cancelled")
+               for t in data.get("minority_tables", {}).values())
+
+
+def _minority_busy(data: dict, player_id: int) -> bool:
+    key = str(player_id)
+    return any(
+        key in table["due"] or key in table.get("uncertain", {})
+        or (table.get("transfer") and table["transfer"][0] == player_id)
+        for table in data.get("minority_tables", {}).values()
+    )
+
+
 def _player_busy(data: dict, player_id: int) -> bool:
+    if _minority_busy(data, player_id):
+        return True
     if any(
         player_id in (int(record.get("p1") or 0), int(record.get("p2") or 0))
         for record in (data.get("matches") or {}).values()
@@ -450,6 +469,14 @@ class GameMenuView(discord.ui.View):
         if guild is None:
             await self.cog._reply(interaction, "只能在服务器中使用。")
             return
+        if select.values[0] in ("minority_open", "minority_join"):
+            await interaction.response.defer(ephemeral=True)
+            minority = self.cog.bot.get_cog("Minority")
+            if not minority or self.cog._unloaded:
+                await self.cog._reply(interaction, "少数派尚未开启，请重新打开菜单。")
+                return
+            await minority.menu(interaction, self.panel_id, select.values[0])
+            return
         async with self.cog._lock(guild):
             data = await self.cog.config.guild(guild).all()
             if int(data.get("message_id") or 0) != self.panel_id:
@@ -499,6 +526,7 @@ class RPSArena(commands.Cog):
             payouts=[],
             codes={},
             bridge_tables={},
+            minority_tables={},
             message_ttl=DEFAULT_TTL,
         )
         self.config.register_member(
@@ -507,6 +535,7 @@ class RPSArena(commands.Cog):
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
         # Red re-executes the module on reload, so the locks live on the bot object.
+        self._accounts = bot.__dict__.setdefault("_arena_accounts", weakref.WeakValueDictionary())
         self._locks = bot.__dict__.setdefault("_rpsarena_locks", {})
         self._views: Dict[int, ArenaView] = {}
         self._again = NextChallengeView(self)
@@ -669,6 +698,27 @@ class RPSArena(commands.Cog):
 
     def _lock(self, guild: discord.Guild) -> asyncio.Lock:
         return self._locks.setdefault(guild.id, asyncio.Lock())
+
+    @asynccontextmanager
+    async def account(self, uid: int):
+        # Always take the guild lock first. No account lock crosses a guild lookup
+        # that itself needs another guild lock, or a second account transaction.
+        if await bank.is_global():
+            async with self._accounts.setdefault(uid, asyncio.Lock()):
+                yield
+        else:
+            yield
+
+    async def _withdraw(self, member, amount):
+        async with self.account(member.id):
+            return await bank.withdraw_credits(member, amount)
+
+    async def _deposit(self, member, amount):
+        async with self.account(member.id):
+            return await bank.deposit_credits(member, amount)
+
+    def minority_busy(self, guild, data, uid):
+        return _bridge_busy(data, uid) or self._revenge_busy(guild.id, uid)
 
     def _stop_views(self, views) -> None:
         for view in views:
@@ -1331,7 +1381,7 @@ class RPSArena(commands.Cog):
                 refunding[index] = True
                 await save()
             try:
-                await bank.deposit_credits(member, stake)
+                await self._deposit(member, stake)
             except Exception:
                 log.exception(
                     "rpsarena: could not refund %s in guild %s", player_id, guild.id
@@ -1394,7 +1444,7 @@ class RPSArena(commands.Cog):
                 return True
         await save(paying=True)
         try:
-            await bank.deposit_credits(member, prize)
+            await self._deposit(member, prize)
         except Exception:
             log.exception("rpsarena: could not pay %s in guild %s", winner, guild.id)
             return False
@@ -1420,7 +1470,7 @@ class RPSArena(commands.Cog):
             match["taking"][0] = True
             await self._save_match(cfg, match)
             try:
-                await bank.withdraw_credits(ia, int(match["stake"]))
+                await self._withdraw(ia, int(match["stake"]))
             except Exception:
                 # Withdrawal failed: take the intent back, best effort.
                 match["taking"][0] = False
@@ -1434,7 +1484,7 @@ class RPSArena(commands.Cog):
             match["taking"][1] = True
             await self._save_match(cfg, match)
             try:
-                await bank.withdraw_credits(ib, int(match["stake"]))
+                await self._withdraw(ib, int(match["stake"]))
             except Exception:
                 match["taking"][1] = False
                 await self._save_match(cfg, match)
@@ -1609,7 +1659,7 @@ class RPSArena(commands.Cog):
             await loser_cfg.games.set(loser_games + 1)
             await loser_cfg.season.set(season)
             try:
-                await bank.deposit_credits(_bank_member(guild, winner_id), prize)
+                await self._deposit(_bank_member(guild, winner_id), prize)
             except Exception:
                 log.exception("rpsarena: payout failed")
                 failed = True
@@ -1671,6 +1721,10 @@ class RPSArena(commands.Cog):
             if not await self._on_current_panel(interaction, data, panel_id):
                 return
         view = self._track_view(GameMenuView(self, panel_id))
+        minority = self.bot.get_cog("Minority")
+        if minority and not await self.bot.cog_disabled_in_guild(minority, guild):
+            view.choose.add_option(label="少数派开桌 · 20", value="minority_open")
+            view.choose.add_option(label="少数派加入 · 20", value="minority_join")
         try:
             await interaction.response.send_message(
                 "请选择要进行的操作：", view=view, ephemeral=True
@@ -2052,17 +2106,22 @@ class RPSArena(commands.Cog):
             if not self._unloaded:
                 await self._cancel_match(guild, match, "对局异常，押注已退还。")
 
+    async def _minority_payment_pending(self, data, uid):
+        if await bank.is_global():
+            return any(_minority_busy(d, uid) for d in (await self.config.all_guilds()).values())
+        return _minority_busy(data, uid)
+
     async def _on_claim(
         self, interaction: discord.Interaction, command: bool = False
     ) -> None:
-        if command:
+        if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         if guild is None:
             await self._reply(interaction, "只能在服务器中使用。")
             return
         reply = ""
-        async with self._lock(guild):
+        async with self._lock(guild), self.account(interaction.user.id):
             data = await self.config.guild(guild).all()
             if not await self._on_current_panel(interaction, data, command=command):
                 return
@@ -2086,6 +2145,8 @@ class RPSArena(commands.Cog):
                         f"救济金只在余额低于 {STAKE_MIN} {currency} 时可领，"
                         f"你当前的余额是 {balance} {currency}。"
                     )
+                elif await self._minority_payment_pending(data, interaction.user.id):
+                    reply = "少数派还有入场费或奖金未结清，退桌或结算后再来领取。"
                 elif max_balance and balance + DAILY_CREDITS > max_balance:
                     reply = "余额将超过上限，无法领取。"
                 else:
@@ -2664,7 +2725,7 @@ class RPSArena(commands.Cog):
                         tables[token] = record
                         await cfg.bridge_tables.set(tables)
                         try:
-                            await bank.withdraw_credits(
+                            await self._withdraw(
                                 interaction.user, BRIDGE_TICKET
                             )
                         except Exception:
@@ -2792,7 +2853,7 @@ class RPSArena(commands.Cog):
                             tables[chosen] = record
                             await cfg.bridge_tables.set(tables)
                             try:
-                                await bank.withdraw_credits(
+                                await self._withdraw(
                                     interaction.user, BRIDGE_TICKET
                                 )
                             except Exception:
@@ -4104,7 +4165,7 @@ class RPSArena(commands.Cog):
                     remaining[index] = entry
                     await cfg.payouts.set(remaining)
                 try:
-                    await bank.deposit_credits(member, amount)
+                    await self._deposit(member, amount)
                 except Exception:
                     log.exception(
                         "rpsarena: payout failed for %s in guild %s", player_id, guild.id
@@ -4174,7 +4235,7 @@ class RPSArena(commands.Cog):
             if self._delivering:
                 return False
             data = await cfg.all()
-            if data.get("matches") or data.get("bridge_tables"):
+            if data.get("matches") or data.get("bridge_tables") or _minority_live(data):
                 return False
             if data.get("payouts"):
                 paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
@@ -4320,7 +4381,7 @@ class RPSArena(commands.Cog):
                 data = await self.config.guild_from_id(guild_id).all()
             if not int(data.get("channel_id") or 0) or not int(data.get("message_id") or 0):
                 continue
-            if data.get("matches") or data.get("bridge_tables"):
+            if data.get("matches") or data.get("bridge_tables") or _minority_live(data):
                 continue  # the settlement happens after every match and table ends
             season_end = int(data.get("season_end") or 0)
             if not data.get("payouts") and not (season_end and season_end <= current):
@@ -4337,9 +4398,9 @@ class RPSArena(commands.Cog):
         cfg = self.config.guild(guild)
         async with self._lock(guild):
             data = await cfg.all()
-            if data.get("matches") or data.get("bridge_tables"):
+            if data.get("matches") or data.get("bridge_tables") or _minority_live(data):
                 raise commands.UserFeedbackCheckFailure(
-                    "有未结算的对局或断桥桌，无法重开天梯。"
+                    "有未结算的对局或游戏桌，无法重开天梯。"
                 )
             await cfg.pending.set({})
             self._forget_challenges(guild.id)
@@ -4367,6 +4428,8 @@ class RPSArena(commands.Cog):
         failed = False
         async with self._lock(guild):
             data = await cfg.all()
+            if _minority_live(data):
+                raise commands.UserFeedbackCheckFailure("少数派正在进行，请先结束对局。")
             for token, record in list((data.get("matches") or {}).items()):
                 if not record.get("winner"):
                     # A cancelled record can never be settled or paid as a win later.

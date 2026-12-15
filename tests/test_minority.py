@@ -1,0 +1,307 @@
+"""Run python tests/test_minority.py with Red installed, using the repository's offline harness."""
+import asyncio
+import importlib.util
+from unittest.mock import patch
+
+import test_rpsarena as h
+import minority
+from minority.economy import Pending, TablePayments, split_prize
+from minority.game import Game
+
+A, B, C = h.ALICE, h.BOB, h.CAROL
+
+
+def wallet(channel=h.CHANNEL_ID, guild=None):
+    return TablePayments(h.cog, guild or h.guild, channel)
+
+
+def interaction(uid):
+    return h.FakeInteraction(h.members[uid])
+
+
+async def press(view, label, uid):
+    click = interaction(uid)
+    await h.press(view, label, click)
+    return h.texts(click)[-1]
+
+
+async def test_rollover_double_and_score():
+    game = Game(range(5))
+    game.begin_vote()
+    for uid in game.players:
+        game.vote(uid, "lime")
+    assert game.reveal().carry == 50
+    game.advance()
+    game.claim(0, "lime")
+    game.begin_vote()
+    for uid in game.players:
+        game.vote(uid, "peach" if uid == 0 else "lime", double=uid == 0)
+    result = game.reveal()
+    assert result.counts == {"peach": 2, "lime": 4}
+    assert game.scores[0] == 100 and game.bluffs()[0] == 1
+    game.advance()
+    game.begin_vote()
+    try:
+        game.vote(0, "lime", double=True)
+    except ValueError:
+        assert not game.votes
+    else:
+        raise AssertionError("reused double vote")
+
+
+async def test_lobby_exit_cancel_and_cooldown():
+    ctx = h.FakeCtx(h.guild, h.channel, h.members[A])
+    run = asyncio.create_task(cog.minority.callback(cog, ctx))
+    while not ctx.sent and not run.done():
+        await asyncio.sleep(.01)
+    if run.done():
+        await run
+    view = ctx.sent[0].view
+    assert await h.balance(A) == 980
+    await press(view, "加入 · 20 credits", B)
+    await press(view, "加入 · 20 credits", B)
+    assert await h.balance(B) == 980
+    with patch.object(h.bot, "cog_disabled_in_guild", return_value=True):
+        assert "禁用" in await press(view, "加入 · 20 credits", C)
+        assert await h.balance(C) == 1000
+        await press(view, "退出", B)
+        assert await h.balance(B) == 1000
+        await press(view, "取消", A)
+    await run
+    assert await h.balance(A) == 1000 and not await wallet().read()
+    await cog.minority.callback(cog, ctx)
+    assert "稍后" in ctx.sent[-1].content and await h.balance(A) == 1000
+
+
+async def test_shared_seats_and_season():
+    await wallet().enter(A, host=True)
+    assert "已有对局" in h.texts(await h.press_challenge(A))[-1]
+    click = interaction(A)
+    await h.cog._bridge_open(click, 2)
+    assert "已有对局" in h.texts(click)[-1]
+    assert not await h.cog._settle_season(h.guild, force=True)
+    await h.challenge(B)
+    await h.cog._bridge_open(interaction(C), 2)
+    assert (await h.state())["bridge_tables"]
+    for uid in (A, B, C):
+        try:
+            await wallet(h.CHANNEL2_ID).enter(uid, host=True)
+        except ValueError:
+            continue
+        raise AssertionError("admitted a busy player")
+    await h.cog._bridge_cancel(interaction(C))
+    await wallet().finish()
+
+
+async def test_prize_cap_retry_and_pool_once():
+    w = wallet()
+    for uid in (A, B, C):
+        await w.enter(uid, host=uid == A)
+    await h.bank.set_max_balance(1000, h.guild)
+    awards, fee = split_prize(3, [A, B])
+    try:
+        await w.settle([A, B, C], awards, fee)
+    except Pending:
+        assert (await w.read())["decided"]
+    else:
+        raise AssertionError("expected capped payments")
+    finally:
+        await h.bank.set_max_balance(h.default_max_balance, h.guild)
+    await cog.on_guild_available(h.guild)
+    await cog.recover()
+    assert (await h.state())["pool"] == 6
+    assert [await h.balance(uid) for uid in (A, B, C)] == [1007, 1007, 980]
+    assert not await w.read()
+
+
+async def test_ambiguous_deposit_is_not_replayed():
+    w = wallet()
+    await w.enter(A, host=True)
+    deposit = h.bank.deposit_credits
+
+    async def interrupted(member, amount):
+        await deposit(member, amount)
+        raise OSError("bank acknowledgement lost")
+
+    with patch.object(h.bank, "deposit_credits", interrupted):
+        try:
+            await w.finish()
+        except (OSError, Pending):
+            pass
+    await h.bank.withdraw_credits(h.members[A], 20)  # unrelated purchase
+    await cog.recover()
+    assert await h.balance(A) == 980
+    record = await w.read()
+    token = record["uncertain"][str(A)]["id"]
+    async with w.lock:
+        await w.resolve_locked(token, True)
+        await w.finish_locked()
+    assert await h.balance(A) == 980 and not await w.read()
+
+
+async def test_one_bad_channel_does_not_block_other_refunds():
+    first, second = wallet(), wallet(h.CHANNEL2_ID)
+    await first.enter(A, host=True)
+    await second.enter(B, host=True)
+    original = TablePayments.read
+
+    async def fail_one(self):
+        if self.key == first.key:
+            raise OSError("read interrupted")
+        return await original(self)
+
+    with patch.object(TablePayments, "read", fail_one):
+        await cog.recover()
+    assert await first.read() and not await second.read()
+    assert await h.balance(B) == 1000
+    await first.finish()
+
+
+async def test_failed_join_save_stops_lobby():
+    w = wallet()
+    await w.enter(A, host=True)
+    table = minority.Table(cog, h.channel, A, w, "credits", h.channel.send)
+    view = minority.Stage(table, "join")
+    save = w.save
+
+    async def fail_ack(record):
+        if str(B) in record["due"]:
+            raise OSError("lost admission write")
+        await save(record)
+
+    with patch.object(w, "save", fail_ack):
+        await press(view, "加入 · 20 credits", B)
+    assert view.problem and view.complete() and view.changed.is_set()
+    assert table.players == [A] and await h.balance(B) == 980
+    await cog.recover()
+    assert await h.balance(A) == 1000 and await w.read()
+
+
+async def test_global_bank_competing_entries_and_relief():
+    other = h.FakeGuild(h.GUILD2_ID)
+    other.add_member(h.FakeMember(A, other, "alice"))
+    await h.cog.config.guild(other).message_id.set(h.MESSAGE2_ID)
+    await h.bank.set_global(True)
+    try:
+        await h.bank.set_balance(h.members[A], 20)
+        w1, w2 = wallet(h.CHANNEL2_ID, other), wallet()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        withdraw = h.bank.withdraw_credits
+
+        async def slow(member, amount):
+            entered.set()
+            await release.wait()
+            return await withdraw(member, amount)
+
+        with patch.object(h.bank, "withdraw_credits", slow):
+            first = asyncio.create_task(w1.enter(A, host=True))
+            await entered.wait()
+            second = asyncio.create_task(w2.enter(A, host=True))
+            await asyncio.sleep(.05)
+            release.set()
+            await first
+            try:
+                await second
+            except ValueError:
+                pass
+            assert not await w2.read()
+        claim = await h.claim(A)
+        assert claim.outbox[0]["via"] == "response_defer"
+        assert "未结清" in h.texts(claim)[-1]
+        assert await h.balance(A) == 0
+        await w1.finish()
+        assert await h.balance(A) == 20
+    finally:
+        await h.bank.set_global(False)
+
+
+async def test_disabled_replay_and_stale_recovery():
+    with patch.object(h.bot, "cog_disabled_in_guild", return_value=True):
+        reply = await press(minority.Replay(cog, "credits"), "再来一局 · 20 credits", A)
+        assert "禁用" in reply and await h.balance(A) == 1000
+    stale = minority.Minority(h.bot)
+    await stale.cog_unload()
+    await wallet().enter(A, host=True)
+    await stale.recover()
+    assert await h.balance(A) == 980
+    await wallet().finish()
+
+
+async def test_final_card_survives_blocked_payout():
+    w = wallet()
+    for uid in (A, B, C):
+        await w.enter(uid, host=uid == A)
+    table = minority.Table(cog, h.channel, A, w, "credits", h.channel.send)
+    table.players = [A, B, C]
+
+    async def play_stage(phase):
+        if phase == "vote":
+            for uid in table.players:
+                table.game.vote(uid, "lime" if uid == A else "peach")
+        return True
+
+    await h.bank.set_max_balance(1000, h.guild)
+    try:
+        with patch.object(table, "stage", play_stage), patch.object(minority, "ROUND_DELAY", 0):
+            await table.run()
+        card = h.channel.sent[-1]["embed"]
+        assert "待发" in card.description and "本场排名" in card.description
+        assert "到账" not in card.description and (await w.read())["decided"]
+    finally:
+        await h.bank.set_max_balance(h.default_max_balance, h.guild)
+    await w.finish()
+
+
+async def test_refund_cannot_interleave_with_global_claim():
+    other = h.FakeGuild(h.GUILD2_ID)
+    other.add_member(h.FakeMember(A, other, "alice"))
+    await h.cog.config.guild(other).message_id.set(h.MESSAGE2_ID)
+    await h.bank.set_global(True)
+    try:
+        await h.bank.set_balance(h.members[A], 20)
+        w = wallet(h.CHANNEL2_ID, other)
+        await w.enter(A, host=True)
+        read = h.bank.get_balance
+        seen, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(member):
+            value = await read(member)
+            if member.guild is h.guild and not seen.is_set():
+                seen.set()
+                await release.wait()
+            return value
+
+        with patch.object(h.bank, "get_balance", slow):
+            claim = asyncio.create_task(h.claim(A))
+            await seen.wait()
+            refund = asyncio.create_task(w.finish())
+            await asyncio.sleep(.05)
+            release.set()
+            await asyncio.gather(claim, refund)
+        assert await h.balance(A) == 20
+    finally:
+        await h.bank.set_global(False)
+
+
+async def main():
+    global cog
+    await h.setup()
+    await h.bot._async_setup_hook()
+    h.patch_guild_lookup()
+    await h.bot.load_extension(importlib.util.find_spec("minority"))
+    cog = h.bot.get_cog("Minority")
+    tests = [f for name, f in globals().items() if name.startswith("test_")]
+    try:
+        for test in tests:
+            await h.reset(minority_tables={})
+            await asyncio.wait_for(test(), 10)
+            print("PASS", test.__name__)
+        print(f"{len(tests)} passed")
+    finally:
+        await cog.cog_unload()
+        h.cog.cog_unload()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

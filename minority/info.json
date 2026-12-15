@@ -1,0 +1,9 @@
+{
+    "name": "minority",
+    "author": ["litianxiu01-pixel"],
+    "short": "桃桃市 · 少数派赌局",
+    "description": "3–20 人，每人入场 20。嘴上随便说，手里偷偷投。少数派分本轮积分，五轮后本场积分最高的人拿走 90%，10% 进入猜拳天梯公共奖池。需加载 rpsarena。",
+    "end_user_data_statement": "本场放话、投票及排名仅存于内存。使用 Red bank 和 RPSArena 的服务器配置保存待处理的入场费、退款、奖金、玩家 ID 和待确认的转账编号、金额和转账前余额，对账完成后清除本桌记录。消息沿用猜拳天梯的自动清除设置。",
+    "min_bot_version": "3.5.0",
+    "type": "COG"
+}

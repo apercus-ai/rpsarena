@@ -127,7 +127,7 @@ class FakeMessage:
         self.history = []
         self.attachments = []
 
-    async def edit(self, *, content=None, embed=None, view=None):
+    async def edit(self, *, content=None, embed=None, view=None, allowed_mentions=None):
         await asyncio.sleep(0)  # a real yield: cancellation must be able to land here
         if content is not None:
             self.content = content
@@ -5446,7 +5446,10 @@ async def test_relief_only_below_minimum_once_per_day():
     await cog._refresh(guild)
     inter = await claim(ALICE)
     assert await balance(ALICE) == 12
+    assert [entry["via"] for entry in inter.outbox] == ["response_defer", "followup"]
+    assert all(entry["ephemeral"] for entry in inter.outbox)
     assert texts(inter) == [
+        "",
         "救济金只在余额低于 5 桃贝 时可领，你当前的余额是 12 桃贝。"
     ]
     names = [field.name for field in panel_message.embed.fields]
