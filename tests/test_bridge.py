@@ -681,6 +681,8 @@ async def test_start_refund_failure_does_not_claim_refund():
     assert any("查看桌卡" in text for text in base.texts(handles[ALICE]))
     assert not any("押注已退回" in text for text in base.texts(handles[ALICE]))
     assert "退还押注时遇到问题" in (card.embed.description or "")
+    for uid in (ALICE, BOB, CAROL):
+        await base.confirm_transfer(uid)
     await cog._bridge_recover_guild(guild)
     assert await tables() == {}
     await assert_balances(1000, (ALICE, BOB, CAROL))
@@ -1226,6 +1228,8 @@ async def test_uncharged_seat_aborts_start_and_settlement():
     )
     host_inter = interaction(ALICE)
     await cog._bridge_start(host_inter, token)
+    await base.confirm_transfer(BOB)
+    await cog._bridge_tick_recover(guild)
     assert await tables() == {}
     await assert_balances(1000, (ALICE, BOB, CAROL))
 
@@ -1293,6 +1297,8 @@ async def test_recovery_refunds_waiting_playing_and_cancelled():
     assert record.get("cancelled") is True
     assert await base.balance(ALICE) == 980
     assert await base.balance(BOB) == 980
+    await base.confirm_transfer(ALICE)
+    await base.confirm_transfer(BOB)
     await cog._bridge_recover_guild(guild)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1000
@@ -1435,6 +1441,7 @@ async def test_settled_payout_retry_pays_current_ledger_once():
     payouts = (await base.state())["payouts"]
     assert [entry["id"] for entry in payouts] == [BOB]
 
+    await base.confirm_transfer(BOB)
     await cog._bridge_recover_guild(guild)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1012
@@ -1445,7 +1452,7 @@ async def test_settled_payout_retry_pays_current_ledger_once():
     assert await base.balance(BOB) == 1001
 
 
-async def test_join_charge_failure_refunds_only_the_new_seat():
+async def test_join_uncertain_charge_cancels_until_confirmed():
     await reset()
     await open_table(ALICE)
     token, _record = await single_table()
@@ -1463,12 +1470,54 @@ async def test_join_charge_failure_refunds_only_the_new_seat():
     finally:
         base.bank.withdraw_credits = real_withdraw
     record = (await tables())[token]
-    assert record["players"] == [ALICE]
-    assert record["before"] == [1000]
-    assert record["charged"] == [True]
-    assert await base.balance(BOB) == 1000
-    assert await base.balance(ALICE) == 980
-    assert any("未能入座" in text for text in base.texts(bob_inter))
+    assert record["cancelled"] and record["taking"] == [False, True]
+    assert await base.balance(BOB) == 980
+    assert await base.balance(ALICE) == 1000
+    assert any("已取消" in text for text in base.texts(bob_inter))
+    await cog._bridge_tick_recover(guild)
+    assert await base.balance(BOB) == 980
+    await base.confirm_transfer(BOB, True)
+    await cog._bridge_tick_recover(guild)
+    assert not await tables() and await base.balance(BOB) == 1000
+
+
+async def uncertain_join_card():
+    await reset()
+    await open_table(ALICE)
+    token, _record = await single_table()
+    card = cog._bridge_messages[token]
+    real_withdraw = base.bank.withdraw_credits
+
+    async def withdraw(member, amount):
+        if member.id == BOB:
+            await real_withdraw(member, amount)
+            raise RuntimeError("gateway failed after the withdrawal")
+        return await real_withdraw(member, amount)
+
+    base.bank.withdraw_credits = withdraw
+    try:
+        await join_table(BOB, token)
+    finally:
+        base.bank.withdraw_credits = real_withdraw
+    assert "扣款待核对" in (card.embed.description or "")
+    await base.confirm_transfer(BOB, True)
+    return card
+
+
+async def test_tick_recovery_clears_pending_charge_text():
+    card = await uncertain_join_card()
+    await cog._bridge_tick_recover(guild)
+    assert await tables() == {}
+    assert "扣款待核对" not in (card.embed.description or "")
+    assert "账款已结清" in (card.embed.description or "")
+
+
+async def test_restart_recovery_clears_pending_charge_text():
+    card = await uncertain_join_card()
+    await cog._bridge_recover_guild(guild)
+    assert await tables() == {}
+    assert "扣款待核对" not in (card.embed.description or "")
+    assert "账款已结清" in (card.embed.description or "")
 
 
 async def test_join_charge_and_seat_refund_failure_cancels_everything():
@@ -1500,13 +1549,15 @@ async def test_join_charge_and_seat_refund_failure_cancels_everything():
     assert await base.balance(ALICE) == 980
     assert await base.balance(BOB) == 980
     assert any("已取消" in text for text in base.texts(bob_inter))
+    await base.confirm_transfer(ALICE)
+    await base.confirm_transfer(BOB, True)
     await cog._bridge_recover_guild(guild)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1000
     assert await base.balance(BOB) == 1000
 
 
-async def test_open_charge_failure_leaves_no_table():
+async def test_open_charge_failure_clears_after_confirmation():
     await reset()
     real_withdraw = base.bank.withdraw_credits
 
@@ -1518,6 +1569,8 @@ async def test_open_charge_failure_leaves_no_table():
         inter = await open_table(ALICE)
     finally:
         base.bank.withdraw_credits = real_withdraw
+    await base.confirm_transfer(ALICE)
+    await cog._bridge_tick_recover(guild)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1000
     assert any("扣款失败" in text for text in base.texts(inter))
@@ -1573,6 +1626,8 @@ async def test_close_refunds_a_cancelled_table():
     assert record.get("cancelled") is True
     assert record["charged"] == [True, True]
 
+    await base.confirm_transfer(ALICE)
+    await base.confirm_transfer(BOB)
     ctx = base.FakeCtx(guild, channel, members[ALICE])
     await cog._close(ctx)
     assert await tables() == {}
@@ -1618,6 +1673,7 @@ async def test_close_refuses_while_payout_fails_then_retries():
         base.bank.deposit_credits = real_deposit
     assert len(await tables()) == 1
     assert (await base.state())["message_id"] != 0
+    await base.confirm_transfer(ALICE)
     await cog._bridge_recover_guild(guild)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1012
@@ -1741,6 +1797,8 @@ async def test_season_tick_retries_a_cancelled_refund_and_settles():
     assert record.get("cancelled") is True
     assert "退还押注时遇到问题" in (card.embed.description or "")
 
+    await base.confirm_transfer(ALICE)
+    await base.confirm_transfer(BOB)
     await cog.config.guild(guild).season_end.set(past)
     base.patch_guild_lookup()
     try:
@@ -2109,9 +2167,11 @@ TESTS = (
     test_recovery_finishes_verdict_and_never_doubles,
     test_recovery_delivers_a_paid_table_whose_delivery_was_lost,
     test_settled_payout_retry_pays_current_ledger_once,
-    test_join_charge_failure_refunds_only_the_new_seat,
+    test_join_uncertain_charge_cancels_until_confirmed,
+    test_tick_recovery_clears_pending_charge_text,
+    test_restart_recovery_clears_pending_charge_text,
     test_join_charge_and_seat_refund_failure_cancels_everything,
-    test_open_charge_failure_leaves_no_table,
+    test_open_charge_failure_clears_after_confirmation,
     test_season_open_and_close_gates_include_bridge,
     test_close_refunds_a_cancelled_table,
     test_close_refuses_while_payout_fails_then_retries,
