@@ -4,11 +4,14 @@ import logging
 import time
 
 import discord
-from redbot.core import bank, commands
+from redbot.core import Config, bank, commands
+from redbot.core.utils import get_end_user_data_statement
 from redbot.core.utils.chat_formatting import pagify
 
 from .economy import ENTRY, KEY, Pending, Rejected, TablePayments, currency_label, prize_total, split_prize
 from .game import Game, ROUNDS, SIDES
+
+__red_end_user_data_statement__ = get_end_user_data_statement(__file__)
 
 log = logging.getLogger("red.minority")
 ICONS = {"peach": "🍑", "lime": "🍈"}
@@ -389,6 +392,54 @@ class Minority(commands.Cog):
             task = asyncio.create_task(arena._ttl_sweep(message, guild, None))
             self.deletions.add(task)
             task.add_done_callback(self.deletions.discard)
+
+    async def red_delete_data_for_user(self, *, requester, user_id):
+        """Remove only this user's seat and receipts, never replay a bank operation."""
+        # The ledger must remain accessible even if RPSArena is currently unloaded.
+        arena = self.bot.get_cog("RPSArena")
+        config = arena.config if arena else Config.get_conf(
+            None, identifier=0x525053, cog_name="RPSArena"
+        )
+        locks = self.bot.__dict__.setdefault("_rpsarena_locks", {})
+        key = str(user_id)
+        tasks = set()
+        for gid in await config.all_guilds():
+            async with locks.setdefault(gid, asyncio.Lock()):
+                cfg = config.guild_from_id(gid)
+                records = await cfg.get_raw(KEY, default={})
+                changed = False
+                stop = []
+                for channel_id, record in list(records.items()):
+                    legacy = record.get("transfer")
+                    found = record["due"].pop(key, None) is not None
+                    receipt = record.get("uncertain", {}).pop(key, None)
+                    if legacy and str(legacy[0]) == key:
+                        del record["transfer"]
+                        found = True
+                    if not found and not receipt:
+                        continue
+                    changed = True
+                    if not record.get("decided"):
+                        record["cancelled"] = True
+                        stop.append(int(channel_id))
+                    if not (record["due"] or record.get("uncertain") or record.get("transfer")):
+                        del records[channel_id]
+                if changed:
+                    await cfg.set_raw(KEY, value=records)
+                for channel_id in stop:
+                    active = self.tables.get(channel_id)
+                    if active:
+                        owner, task = active
+                        room = owner.rooms.get(channel_id)
+                        if room and not task.done():
+                            task.cancel()
+                            tasks.add(task)
+        # Table cleanup refunds remaining participants under the same guild lock.
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for seat in list(self.cooldowns):
+            if seat[1] == user_id:
+                self.cooldowns.pop(seat, None)
 
     async def cog_load(self):
         if self.bot.is_ready():

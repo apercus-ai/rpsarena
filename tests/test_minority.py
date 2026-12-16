@@ -465,6 +465,41 @@ async def test_ttl_survives_arena_unload_and_zero_disables():
     assert not retained.deleted
 
 
+async def test_delete_respects_independent_receipts_and_legacy():
+    assert "转账" in minority.__red_end_user_data_statement__
+    first, other = wallet(), wallet(h.CHANNEL2_ID)
+    receipt = {"id": "abc", "delta": 27, "before": 980}
+    await first.save({"decided": True, "due": {str(A): 27, str(B): 27},
+                      "uncertain": {str(A): dict(receipt, id="def"), str(B): receipt}})
+    await other.save({"due": {str(C): 20}, "transfer": [A, 1000, -20]})
+    with patch.object(h.bot, "get_cog", return_value=None):
+        await cog.red_delete_data_for_user(requester="discord_deleted_user", user_id=A)
+    assert (await first.read()) == {"decided": True, "due": {str(B): 27},
+                                    "uncertain": {str(B): receipt}}
+    assert (await other.read()) == {"cancelled": True, "due": {str(C): 20}}
+    await cog.recover()
+    await cog.recover()
+    assert await h.balance(A) == await h.balance(B) == 1000
+    assert await h.balance(C) == 1020 and not await other.read()
+    assert (await first.read())["uncertain"] == {str(B): receipt}
+
+
+async def test_delete_live_seat_aborts_and_only_refunds_peers():
+    ctx = h.FakeCtx(h.guild, h.channel, h.members[A])
+    run = asyncio.create_task(cog.minority.callback(cog, ctx))
+    while not ctx.sent and not run.done():
+        await asyncio.sleep(.01)
+    view = ctx.sent[0].view
+    await press(view, "加入 · 20 credits", B)
+    await press(view, "加入 · 20 credits", C)
+    await cog.red_delete_data_for_user(requester="user_strict", user_id=A)
+    assert view.is_finished() and run.done()
+    assert (h.guild.id, A) not in cog.cooldowns
+    assert not await wallet().read() and h.channel.id not in cog.tables
+    assert await h.balance(A) == 980  # Red owns the requesting user's bank deletion.
+    assert await h.balance(B) == await h.balance(C) == 1000
+
+
 async def main():
     global cog
     await h.setup()
