@@ -21,7 +21,7 @@ from redbot.core._cli import parse_cli_flags
 from redbot.core.bot import Red
 
 WORKSPACE = Path(__file__).resolve().parent.parent
-TMP_ROOT = WORKSPACE / ".tools" / "tmp"
+TMP_ROOT = Path(tempfile.gettempdir()) / "rpsarena-tests"
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
@@ -127,11 +127,17 @@ class FakeMessage:
         self.history = []
         self.attachments = []
 
+    @property
+    def embeds(self):
+        return [self.embed] if self.embed is not None else []
+
     async def edit(self, *, content=None, embed=None, view=None):
         await asyncio.sleep(0)  # a real yield: cancellation must be able to land here
         if content is not None:
             self.content = content
-        self.embed = embed
+        # discord.py leaves the embed alone when the argument is omitted.
+        if embed is not None:
+            self.embed = embed
         self.view = view
         self.edits += 1
         self.history.append(embed)
@@ -479,6 +485,7 @@ async def reset(*, balances=None, **overrides):
         "payouts": [],
         "codes": {},
         "bridge_tables": {},
+        "witch_table": {},
         "message_ttl": 60,
     }
     values.update(overrides)
@@ -1330,6 +1337,9 @@ async def test_game_menu_opens_ephemeral_with_options():
         "断桥离桌",
         "断桥开始",
         "断桥取消",
+        "一桃设宴",
+        "一桃赴宴",
+        "一桃撤宴",
     ]
     assert view in cog._temp_views
 
@@ -6033,7 +6043,12 @@ async def test_slash_challenge_accept_and_cancel():
     await reset()
     inter, view = await open_hub(ALICE)
     _, games = await press_hub(view, "游戏", ALICE)
-    assert [button.label for button in games.children] == ["猜拳", "断桥", "返回"]
+    assert [button.label for button in games.children] == [
+        "猜拳",
+        "断桥",
+        "一桃",
+        "返回",
+    ]
     _, rps = await press_hub(games, "猜拳", ALICE)
     assert [button.label for button in rps.children] == [
         "发起挑战",
