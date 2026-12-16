@@ -500,6 +500,37 @@ async def test_delete_live_seat_aborts_and_only_refunds_peers():
     assert await h.balance(B) == await h.balance(C) == 1000
 
 
+async def test_delete_during_open_does_not_recharge_user():
+    await h.reset(minority_tables={str(h.CHANNEL_ID): {"due": {str(A): 20}}})
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_finish = TablePayments.finish
+
+    async def slow_finish(self):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await original_finish(self)
+
+    ctx = h.FakeCtx(h.guild, h.channel, h.members[A])
+    with patch.object(TablePayments, "finish", slow_finish):
+        run = asyncio.create_task(cog.minority.callback(cog, ctx))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await cog.red_delete_data_for_user(requester="user_strict", user_id=A)
+            release.set()
+            await asyncio.sleep(.05)
+            assert run.done()
+            assert not await wallet().read()
+            assert h.channel.id not in cog.tables
+            assert not ctx.sent
+            assert await h.balance(A) == 1000
+        finally:
+            release.set()
+            if not run.done():
+                run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
 async def main():
     global cog
     await h.setup()

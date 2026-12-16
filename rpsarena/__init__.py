@@ -1495,7 +1495,7 @@ class RPSArena(commands.Cog):
                 await self._recover_guild(ctx.guild, only=token)
             if token is not None:
                 await self._bridge_tick_recover(ctx.guild)
-                lines.append("赛季奖励将在下次结算检查时处理。请再次查询未结款项。")
+                lines.append("未结清的款项会在下次恢复或结算检查时重试，请再次查询未结款项。")
         except Exception:
             log.exception("rpsarena: review failed in %s", ctx.guild.id)
             lines = ["对账中断，请重新查询后再操作。"]
@@ -3572,12 +3572,13 @@ class RPSArena(commands.Cog):
                     }
                 )
         for outcome in outcomes:
-            text = outcome["text"]
-            if outcome["failed"]:
-                if (outcome["record"] or {}).get("verdict"):
+            record = outcome["record"]
+            if (record or {}).get("verdict"):
+                text = outcome["text"]
+                if outcome["failed"]:
                     text += " 奖金发放待核对，请联系管理员。"
-                else:
-                    text += " 押注暂时无法退还，请联系管理员。"
+            else:
+                text = self._bridge_abort_text(record, outcome["cleared"])
             await self._edit_bridge_card(
                 guild, outcome["record"] or {"token": outcome["token"]}, text
             )
@@ -3612,12 +3613,13 @@ class RPSArena(commands.Cog):
                     }
                 )
         for outcome in outcomes:
-            text = outcome["text"]
-            if outcome["failed"]:
-                if (outcome["record"] or {}).get("verdict"):
+            record = outcome["record"]
+            if (record or {}).get("verdict"):
+                text = outcome["text"]
+                if outcome["failed"]:
                     text += " 奖金发放待核对，请联系管理员。"
-                else:
-                    text += " 押注暂时无法退还，请联系管理员。"
+            else:
+                text = self._bridge_abort_text(record, outcome["cleared"])
             await self._edit_bridge_card(
                 guild, outcome["record"] or {"token": outcome["token"]}, text
             )

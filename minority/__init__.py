@@ -429,9 +429,9 @@ class Minority(commands.Cog):
                 for channel_id in stop:
                     active = self.tables.get(channel_id)
                     if active:
-                        owner, task = active
-                        room = owner.rooms.get(channel_id)
-                        if room and not task.done():
+                        _owner, task = active
+                        # The table can still be opening before rooms gets its entry.
+                        if not task.done():
                             task.cancel()
                             tasks.add(task)
         # Table cleanup refunds remaining participants under the same guild lock.

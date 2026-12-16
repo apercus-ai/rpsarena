@@ -1250,6 +1250,45 @@ async def test_join_uncertain_charge_cancels_until_confirmed():
     assert not await tables() and await base.balance(BOB) == 1000
 
 
+async def uncertain_join_card():
+    await reset()
+    await open_table(ALICE)
+    token, _record = await single_table()
+    card = cog._bridge_messages[token]
+    real_withdraw = base.bank.withdraw_credits
+
+    async def withdraw(member, amount):
+        if member.id == BOB:
+            await real_withdraw(member, amount)
+            raise RuntimeError("gateway failed after the withdrawal")
+        return await real_withdraw(member, amount)
+
+    base.bank.withdraw_credits = withdraw
+    try:
+        await join_table(BOB, token)
+    finally:
+        base.bank.withdraw_credits = real_withdraw
+    assert "扣款待核对" in (card.embed.description or "")
+    await base.confirm_transfer(BOB, True)
+    return card
+
+
+async def test_tick_recovery_clears_pending_charge_text():
+    card = await uncertain_join_card()
+    await cog._bridge_tick_recover(guild)
+    assert await tables() == {}
+    assert "扣款待核对" not in (card.embed.description or "")
+    assert "账款已结清" in (card.embed.description or "")
+
+
+async def test_restart_recovery_clears_pending_charge_text():
+    card = await uncertain_join_card()
+    await cog._bridge_recover_guild(guild)
+    assert await tables() == {}
+    assert "扣款待核对" not in (card.embed.description or "")
+    assert "账款已结清" in (card.embed.description or "")
+
+
 async def test_join_charge_and_seat_refund_failure_cancels_everything():
     await reset()
     await open_table(ALICE)
@@ -1806,6 +1845,8 @@ TESTS = (
     test_recovery_finishes_verdict_and_never_doubles,
     test_settled_payout_retry_pays_current_ledger_once,
     test_join_uncertain_charge_cancels_until_confirmed,
+    test_tick_recovery_clears_pending_charge_text,
+    test_restart_recovery_clears_pending_charge_text,
     test_join_charge_and_seat_refund_failure_cancels_everything,
     test_open_charge_failure_clears_after_confirmation,
     test_season_open_and_close_gates_include_bridge,

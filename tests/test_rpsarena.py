@@ -8384,7 +8384,9 @@ async def test_review_command_is_scoped_and_receipts_are_single_use():
     assert f"<@{ALICE}> +18" in result
     receipt = result.split()[-1]
     assert receipt in await review("查询")
-    assert "已记录" in await review("未执行", receipt)
+    confirmed = await review("未执行", receipt)
+    assert "已记录" in confirmed
+    assert "恢复或结算检查" in confirmed
     assert "没有匹配" in await review("未执行", receipt)
     assert (await state())["matches"] == {"live": live}
     assert await balance(ALICE) == 988
