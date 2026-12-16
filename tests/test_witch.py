@@ -261,6 +261,51 @@ async def test_menu_and_slash_commands():
     assert any("请使用斜杠命令" in (message.content or "") for message in ctx.sent)
 
 
+async def test_duel_hub_witch_page():
+    await reset()
+    _, view = await base.open_hub(ALICE)
+    _, games = await base.press_hub(view, "游戏", ALICE)
+    assert [button.label for button in games.children] == [
+        "猜拳",
+        "断桥",
+        "一桃",
+        "返回",
+    ]
+    witch_inter, witch_page = await base.press_hub(games, "一桃", ALICE)
+    assert witch_inter.outbox[-1]["embed"].title == "黑暗决斗 · 一桃杀三士"
+    assert [button.label for button in witch_page.children] == [
+        "设宴",
+        "赴宴",
+        "撤宴",
+        "返回",
+    ]
+
+    back_inter, back_page = await base.press_hub(witch_page, "返回", ALICE)
+    assert back_inter.outbox[-1]["embed"].title == "黑暗决斗 · 选择游戏"
+    assert back_page is not None
+    _, witch_page = await base.press_hub(back_page, "一桃", ALICE)
+
+    open_inter, _ = await base.press_hub(witch_page, "设宴", ALICE)
+    assert any("毒桃宴已摆下" in text for text in base.texts(open_inter))
+    token, table = next(iter(cog._witch_tables.items()))
+    assert table["host_id"] == ALICE
+    assert table["state"] == "waiting"
+
+    cancel_inter, _ = await base.press_hub(witch_page, "撤宴", ALICE)
+    assert any("毒桃宴已撤席" in text for text in base.texts(cancel_inter))
+    assert cog._witch_tables == {}
+
+    await base.press_hub(witch_page, "设宴", ALICE)
+    _, bob_view = await base.open_hub(BOB)
+    _, bob_games = await base.press_hub(bob_view, "游戏", BOB)
+    _, bob_witch = await base.press_hub(bob_games, "一桃", BOB)
+    join_inter, _ = await base.press_hub(bob_witch, "赴宴", BOB)
+    token, table = next(iter(cog._witch_tables.items()))
+    assert table["state"] == "choosing"
+    assert table["players"] == [ALICE, BOB]
+    assert any("已赴宴" in text for text in base.texts(join_inter))
+
+
 async def test_join_sends_private_poison_pickers():
     await reset()
     host_inter = await open_table(ALICE)
@@ -1269,6 +1314,7 @@ TESTS = (
     test_rules_collision_and_reveal,
     test_open_posts_invitation_and_persists_metadata,
     test_menu_and_slash_commands,
+    test_duel_hub_witch_page,
     test_join_sends_private_poison_pickers,
     test_picker_delivery_does_not_hold_the_guild_lock,
     test_join_rejections_and_private_picker_binding,

@@ -229,6 +229,28 @@ class StakeModal(discord.ui.Modal, title="发起挑战"):
         )
 
 
+class BridgeOpenModal(discord.ui.Modal, title="断桥开桌"):
+    wait_minutes = discord.ui.TextInput(
+        label="等待分钟数",
+        placeholder=f"{BRIDGE_WAIT_MIN} - {BRIDGE_WAIT_MAX}，留空为 {BRIDGE_WAIT_DEFAULT}",
+        max_length=1,
+        required=False,
+    )
+
+    def __init__(
+        self, cog: "RPSArena", guild: discord.Guild, panel_id: int
+    ) -> None:
+        super().__init__()
+        self.cog = cog
+        self.guild = guild
+        self.panel_id = int(panel_id)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.cog._on_bridge_wait(
+            interaction, self.wait_minutes.value, self.panel_id
+        )
+
+
 class ThrowView(discord.ui.View):
     def __init__(
         self, cog: "RPSArena", round_: ThrowRound, player_id: int, token: str
@@ -497,6 +519,137 @@ class GameMenuView(discord.ui.View):
             await self.cog._witch_cancel(interaction, panel_id=self.panel_id)
 
 
+def _hub_embed(description: str, title: str = "桃桃市 · 黑暗决斗") -> discord.Embed:
+    return discord.Embed(title=title, description=description, color=discord.Color.gold())
+
+
+class HubView(discord.ui.View):
+    """One ephemeral card that swaps pages in place; only the opener can press it."""
+
+    def __init__(self, cog: "RPSArena", user_id: int, panel_id: int) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.user_id = int(user_id)
+        self.panel_id = int(panel_id)
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        return interaction.user.id == self.user_id
+
+
+class HubHomeView(HubView):
+    @discord.ui.button(label="个人", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_profile")
+    async def profile(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "profile")
+
+    @discord.ui.button(label="排行榜", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_rank")
+    async def leaderboard(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "leaderboard")
+
+    @discord.ui.button(label="游戏", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_games")
+    async def games(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "games")
+
+
+class HubProfileView(HubView):
+    @discord.ui.button(label="每日领取", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_claim")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_claim(interaction, self)
+
+    @discord.ui.button(label="取消挑战", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_cancel")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_cancel(interaction, self)
+
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_profile")
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "home")
+
+
+class HubLeaderboardView(HubView):
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_rank")
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "home")
+
+
+class HubGamesView(HubView):
+    @discord.ui.button(label="猜拳", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_rps")
+    async def rps(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "rps")
+
+    @discord.ui.button(label="断桥", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_bridge")
+    async def bridge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "bridge")
+
+    @discord.ui.button(label="一桃", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_witch")
+    async def witch(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "witch")
+
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_games")
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "home")
+
+
+class HubRpsView(HubView):
+    @discord.ui.button(label="发起挑战", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_challenge")
+    async def challenge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_rps_action(interaction, self, "challenge")
+
+    @discord.ui.button(label="应战", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_accept")
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_rps_action(interaction, self, "accept")
+
+    @discord.ui.button(label="取消挑战", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_cancel_rps")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_rps_action(interaction, self, "cancel")
+
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_rps")
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "games")
+
+
+class HubBridgeView(HubView):
+    @discord.ui.button(label="开桌", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_bridge_open", row=0)
+    async def open_table(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_bridge_action(interaction, self, "open")
+
+    @discord.ui.button(label="加入", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_bridge_join", row=0)
+    async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_bridge_action(interaction, self, "join")
+
+    @discord.ui.button(label="离桌", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_bridge_leave", row=0)
+    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_bridge_action(interaction, self, "leave")
+
+    @discord.ui.button(label="开始", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_bridge_start", row=1)
+    async def start(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_bridge_action(interaction, self, "start")
+
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.danger, custom_id="rpsarena_hub_bridge_cancel", row=1)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_bridge_action(interaction, self, "cancel")
+
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_bridge", row=1)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "games")
+
+
+class HubWitchView(HubView):
+    @discord.ui.button(label="设宴", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_witch_open")
+    async def open_table(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_witch_action(interaction, self, "open")
+
+    @discord.ui.button(label="赴宴", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_witch_join")
+    async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_witch_action(interaction, self, "join")
+
+    @discord.ui.button(label="撤宴", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_witch_cancel")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_witch_action(interaction, self, "cancel")
+
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_witch")
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "games")
+
+
 class RPSArena(commands.Cog):
     """猜拳天梯：石头剪刀布排位赛。"""
 
@@ -528,6 +681,7 @@ class RPSArena(commands.Cog):
         self._locks = bot.__dict__.setdefault("_rpsarena_locks", {})
         self._views: Dict[int, ArenaView] = {}
         self._again = NextChallengeView(self)
+        self._rematch = bridge.BridgeRematchView(self, timeout=None)
         self._challenges: Dict[Tuple[int, str], discord.Interaction] = {}
         self._expiry: Dict[Tuple[int, str], asyncio.Task] = {}
         self._recovery_task: Optional[asyncio.Task] = None
@@ -574,6 +728,9 @@ class RPSArena(commands.Cog):
         if self._again.is_finished():
             self._again = NextChallengeView(self)
         self.bot.add_view(self._again)
+        if self._rematch.is_finished():
+            self._rematch = bridge.BridgeRematchView(self, timeout=None)
+        self.bot.add_view(self._rematch)
         if self._season_task is not None and not self._season_task.done():
             self._season_task.cancel()
         waiting = []
@@ -673,6 +830,7 @@ class RPSArena(commands.Cog):
     def cog_unload(self) -> None:
         self._unloaded = True
         self._again.stop()
+        self._rematch.stop()
         for view in list(self._round_views):
             view.stop()
             for event in view.round.events.values():
@@ -1759,6 +1917,192 @@ class RPSArena(commands.Cog):
             self._temp_views.discard(view)
             await self._reply(interaction, "无法打开游戏菜单，请重试。")
 
+    async def _hub_guard(self, interaction: discord.Interaction, panel_id: int) -> bool:
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return False
+        async with self._lock(guild):
+            if self._unloaded:
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return False
+            data = await self.config.guild(guild).all()
+            return await self._on_current_panel(interaction, data, int(panel_id))
+
+    async def _hub_show(
+        self,
+        interaction: discord.Interaction,
+        old_view: discord.ui.View,
+        embed: discord.Embed,
+        new_view: discord.ui.View,
+    ) -> None:
+        self._track_view(new_view)
+        try:
+            await interaction.response.edit_message(embed=embed, view=new_view)
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not switch the duel hub page")
+            self._temp_views.discard(new_view)
+            new_view.stop()
+            await self._reply(interaction, "无法切换面板，请重试。")
+            return
+        self._temp_views.discard(old_view)
+        old_view.stop()
+
+    async def _hub_page(
+        self, interaction: discord.Interaction, old_view: HubView, page: str
+    ) -> None:
+        if not await self._hub_guard(interaction, old_view.panel_id):
+            return
+        user_id = interaction.user.id
+        panel_id = old_view.panel_id
+        if page == "profile":
+            embed = _hub_embed(
+                await self._record_text(interaction.guild, interaction.user),
+                "黑暗决斗 · 个人",
+            )
+            view = HubProfileView(self, user_id, panel_id)
+        elif page == "leaderboard":
+            embed = _hub_embed(
+                await self._leaderboard_text(interaction.guild, user_id),
+                "黑暗决斗 · 排行榜",
+            )
+            view = HubLeaderboardView(self, user_id, panel_id)
+        elif page == "games":
+            embed = _hub_embed("选择要玩的游戏：", "黑暗决斗 · 选择游戏")
+            view = HubGamesView(self, user_id, panel_id)
+        elif page == "rps":
+            embed = _hub_embed(
+                "三局两胜，每局 20 秒内出拳；双方押相同赌注，"
+                "胜者拿走 90%，另外 10% 进入奖池。",
+                "黑暗决斗 · 猜拳",
+            )
+            view = HubRpsView(self, user_id, panel_id)
+        elif page == "bridge":
+            currency = await bank.get_currency_name(interaction.guild)
+            embed = _hub_embed(
+                f"3 到 {BRIDGE_MAX_PLAYERS} 人一桌，每人 {BRIDGE_TICKET} {currency} 门票；"
+                "私密选桥，同桥坍塌。",
+                "黑暗决斗 · 断桥",
+            )
+            view = HubBridgeView(self, user_id, panel_id)
+        elif page == "witch":
+            embed = _hub_embed(
+                "两人一桌，9 颗编号桃子；各自私密下毒，轮流吃桃，"
+                "吃到毒桃的人输；不押桃贝，不计积分。",
+                "黑暗决斗 · 一桃杀三士",
+            )
+            view = HubWitchView(self, user_id, panel_id)
+        else:
+            embed = _hub_embed(
+                "选择要前往的入口：\n"
+                "个人：赛季战绩与每日救济金\n"
+                "排行榜：本赛季积分排名\n"
+                "游戏：猜拳、断桥与一桃杀三士"
+            )
+            view = HubHomeView(self, user_id, panel_id)
+        await self._hub_show(interaction, old_view, embed, view)
+
+    async def _hub_claim(
+        self, interaction: discord.Interaction, old_view: HubView
+    ) -> None:
+        if not await self._hub_guard(interaction, old_view.panel_id):
+            return
+        reply = await self._claim_reply(interaction, panel_id=old_view.panel_id)
+        if reply is None:
+            return
+        embed = _hub_embed(
+            await self._record_text(interaction.guild, interaction.user),
+            "黑暗决斗 · 个人",
+        )
+        try:
+            await interaction.response.edit_message(embed=embed, view=old_view)
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not refresh the duel hub profile")
+            await self._reply(interaction, reply)
+            return
+        await self._reply(interaction, reply)
+
+    async def _hub_cancel(
+        self, interaction: discord.Interaction, old_view: HubView
+    ) -> None:
+        if not await self._hub_guard(interaction, old_view.panel_id):
+            return
+        await interaction.response.defer(ephemeral=True)
+        reply = await self._cancel_pending(interaction.guild, interaction.user.id)
+        await self._reply(interaction, reply)
+
+    async def _hub_rps_action(
+        self, interaction: discord.Interaction, old_view: HubView, action: str
+    ) -> None:
+        if not await self._hub_guard(interaction, old_view.panel_id):
+            return
+        if action == "challenge":
+            await self._on_challenge(interaction, command=True)
+        elif action == "accept":
+            await self._on_accept(interaction, command=True)
+        elif action == "cancel":
+            await interaction.response.defer(ephemeral=True)
+            reply = await self._cancel_pending(interaction.guild, interaction.user.id)
+            await self._reply(interaction, reply)
+
+    async def _hub_bridge_action(
+        self, interaction: discord.Interaction, old_view: HubView, action: str
+    ) -> None:
+        if not await self._hub_guard(interaction, old_view.panel_id):
+            return
+        if action == "open":
+            try:
+                await interaction.response.send_modal(
+                    BridgeOpenModal(self, interaction.guild, old_view.panel_id)
+                )
+            except (discord.HTTPException, discord.InteractionResponded):
+                log.exception("rpsarena: could not open the bridge modal")
+                await self._reply(interaction, "无法打开开桌窗口，请重试。")
+            return
+        await interaction.response.defer(ephemeral=True)
+        if action == "join":
+            await self._bridge_join(interaction)
+        elif action == "leave":
+            await self._bridge_leave(interaction)
+        elif action == "start":
+            await self._bridge_start(interaction)
+        elif action == "cancel":
+            await self._bridge_cancel(interaction)
+
+    async def _hub_witch_action(
+        self, interaction: discord.Interaction, old_view: HubView, action: str
+    ) -> None:
+        if not await self._hub_guard(interaction, old_view.panel_id):
+            return
+        await interaction.response.defer(ephemeral=True)
+        if action == "open":
+            await self._witch_open(
+                interaction, command=True, panel_id=old_view.panel_id
+            )
+        elif action == "join":
+            await self._witch_join(interaction, panel_id=old_view.panel_id)
+        elif action == "cancel":
+            await self._witch_cancel(interaction, panel_id=old_view.panel_id)
+
+    async def _on_bridge_wait(
+        self, interaction: discord.Interaction, raw: Optional[str], panel_id: int
+    ) -> None:
+        text = (raw or "").strip()
+        if not text:
+            minutes = BRIDGE_WAIT_DEFAULT
+        elif not text.isdecimal() or not BRIDGE_WAIT_MIN <= int(text) <= BRIDGE_WAIT_MAX:
+            await self._reply(
+                interaction,
+                f"等待时间必须是 {BRIDGE_WAIT_MIN} 到 {BRIDGE_WAIT_MAX} 分钟。",
+            )
+            return
+        else:
+            minutes = int(text)
+        if not await self._hub_guard(interaction, panel_id):
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self._bridge_open(interaction, minutes, command=True)
+
     async def _on_challenge(
         self, interaction: discord.Interaction, command: bool = False
     ) -> None:
@@ -1916,7 +2260,7 @@ class RPSArena(commands.Cog):
             )
         reply = "挑战已发起，等待对方应战。"
         if message is None:
-            reply += "公开邀请发送失败，其他人仍可通过大厅或 /猜拳天梯 应战。"
+            reply += "公开邀请发送失败，其他人仍可通过大厅或 /黑暗决斗 应战。"
         await self._reply(interaction, reply, edit_original=True)
         await self._refresh(guild)
 
@@ -2150,15 +2494,29 @@ class RPSArena(commands.Cog):
     ) -> None:
         if command:
             await interaction.response.defer(ephemeral=True)
+        reply = await self._claim_reply(interaction, command=command)
+        if reply is None:
+            return
+        await self._reply(interaction, reply)
+
+    async def _claim_reply(
+        self,
+        interaction: discord.Interaction,
+        *,
+        command: bool = False,
+        panel_id: Optional[int] = None,
+    ) -> Optional[str]:
         guild = interaction.guild
         if guild is None:
             await self._reply(interaction, "只能在服务器中使用。")
-            return
+            return None
         reply = ""
         async with self._lock(guild):
             data = await self.config.guild(guild).all()
-            if not await self._on_current_panel(interaction, data, command=command):
-                return
+            if not await self._on_current_panel(
+                interaction, data, panel_id, command=command
+            ):
+                return None
             # A global bank shares one balance per user, so the allowance is per user too.
             claim_cfg = (
                 self.config.user(interaction.user)
@@ -2218,7 +2576,21 @@ class RPSArena(commands.Cog):
                         reply = (
                             f"领取成功：+{DAILY_CREDITS} {currency}，当前余额 {new_balance}。"
                         )
-        await self._reply(interaction, reply)
+        return reply
+
+    async def _leaderboard_text(
+        self, guild: discord.Guild, user_id: int, data: Optional[dict] = None
+    ) -> str:
+        if data is None:
+            data = await self.config.guild(guild).all()
+        rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
+        lines = [_rank_line(index + 1, *row) for index, row in enumerate(rows[:10])]
+        own = next((index for index, row in enumerate(rows) if row[0] == user_id), None)
+        if own is None:
+            lines.append("你还没有战绩")
+        else:
+            lines.append(f"你的排名：{_rank_line(own + 1, *rows[own])}")
+        return "\n".join(lines)
 
     async def _on_leaderboard(
         self, interaction: discord.Interaction, command: bool = False
@@ -2232,30 +2604,14 @@ class RPSArena(commands.Cog):
         data = await self.config.guild(guild).all()
         if not await self._on_current_panel(interaction, data, command=command):
             return
-        rows = _standings(
-            await self.config.all_members(guild), int(data.get("season") or 0)
+        await self._reply(
+            interaction, await self._leaderboard_text(guild, interaction.user.id, data)
         )
-        lines = [_rank_line(index + 1, *row) for index, row in enumerate(rows[:10])]
-        own = next((index for index, row in enumerate(rows) if row[0] == interaction.user.id), None)
-        if own is None:
-            lines.append("你还没有战绩")
-        else:
-            lines.append(f"你的排名：{_rank_line(own + 1, *rows[own])}")
-        await self._reply(interaction, "\n".join(lines))
 
-    async def _answer(self, ctx: commands.Context, text: str) -> None:
-        if ctx.interaction is None:
-            await ctx.send(text)
-        elif ctx.interaction.response.is_done():
-            await ctx.interaction.followup.send(text, ephemeral=True)
-        else:
-            await ctx.interaction.response.send_message(text, ephemeral=True)
-
-    async def _on_record(self, ctx: commands.Context) -> None:
-        guild = ctx.guild
+    async def _record_text(self, guild: discord.Guild, member) -> str:
         data = await self.config.guild(guild).all()
         season = int(data.get("season") or 0)
-        member_cfg = self.config.member_from_ids(guild.id, ctx.author.id)
+        member_cfg = self.config.member_from_ids(guild.id, member.id)
         member_data = await member_cfg.all()
         if int(member_data.get("season") or 0) == season:
             rating = int(member_data.get("rating") or 0)
@@ -2267,16 +2623,11 @@ class RPSArena(commands.Cog):
             wins = 0
             losses = 0
             games = 0
-        claim_cfg = (
-            self.config.user(ctx.author)
-            if await bank.is_global()
-            else member_cfg
-        )
+        claim_cfg = self.config.user(member) if await bank.is_global() else member_cfg
         claimed = int(await claim_cfg.claim_day() or 0) == _beijing_day(time.time())
-        await self._answer(
-            ctx,
+        return (
             f"本赛季积分 {rating} 分（{_tier(rating)}），{games} 局 {wins} 胜 {losses} 负。"
-            f"今日救济金：{'已领取' if claimed else '未领取'}。",
+            f"今日救济金：{'已领取' if claimed else '未领取'}。"
         )
 
     async def _cancel_pending(self, guild, user_id: int, token: Optional[str] = None) -> str:
@@ -2305,9 +2656,6 @@ class RPSArena(commands.Cog):
         await self._end_invites(guild, data, "挑战已取消", [record])
         await self._refresh(guild)
         return "已取消你的挑战。"
-
-    async def _cancel_challenge(self, ctx: commands.Context) -> None:
-        await self._answer(ctx, await self._cancel_pending(ctx.guild, ctx.author.id))
 
     async def _wait_round(
         self, round_: ThrowRound, deadline: float
@@ -3336,7 +3684,7 @@ class RPSArena(commands.Cog):
                 text = self._bridge_round_text(
                     round_no, rounds, players, picks, values, scores
                 )
-                await self._edit_bridge_card(guild, record, text)
+                await self._post_bridge_round(guild, round_no, rounds, text)
             if self._unloaded:
                 return
             if not await self._bridge_live(guild, token):
@@ -3385,6 +3733,73 @@ class RPSArena(commands.Cog):
             "积分：" + "，".join(f"<@{player_id}> {scores[player_id]}" for player_id in players)
         )
         return "\n".join(lines)
+
+    async def _post_bridge_round(
+        self, guild: discord.Guild, round_no: int, rounds: int, text: str
+    ) -> None:
+        """A round reveal is its own public message; the opening table card keeps
+        only the table state."""
+        try:
+            channel = self._panel_channel(guild, await self.config.guild(guild).all())
+            if channel is None:
+                return
+            message = await channel.send(
+                embed=discord.Embed(
+                    title=f"断桥 · 第 {round_no}/{rounds} 轮",
+                    description=text,
+                    color=discord.Color.gold(),
+                )
+            )
+            # Round cards are one-shot announcements, like the RPS result card.
+            self._schedule_delete(message, guild)
+        except Exception:
+            log.exception(
+                "rpsarena: could not post a bridge round in guild %s", guild.id
+            )
+
+    async def _post_bridge_final(
+        self, guild: discord.Guild, record: dict, text: str
+    ) -> bool:
+        view = None
+        try:
+            channel = self._panel_channel(guild, await self.config.guild(guild).all())
+            if channel is None:
+                return False
+            players = [
+                int(player_id or 0)
+                for player_id in (
+                    record.get("players")
+                    or (record.get("verdict") or {}).get("players")
+                    or []
+                )
+            ]
+            if players:
+                view = self._track_view(bridge.BridgeRematchView(self, players))
+            embed = discord.Embed(
+                title="断桥 · 结算",
+                description=text,
+                color=discord.Color.gold(),
+            )
+            if players:
+                embed.add_field(
+                    name="原桌玩家",
+                    value="、".join(f"<@{player_id}>" for player_id in players),
+                    inline=False,
+                )
+            message = await channel.send(embed=embed, view=view)
+            self._schedule_delete(message, guild)
+            return True
+        except Exception:
+            if view is not None:
+                self._temp_views.discard(view)
+                view.stop()
+            log.exception(
+                "rpsarena: could not post the bridge settlement in guild %s", guild.id
+            )
+            return False
+
+    async def _bridge_rematch(self, interaction: discord.Interaction) -> None:
+        await self._bridge_open(interaction, BRIDGE_WAIT_DEFAULT, command=True)
 
     async def _bridge_picked(
         self,
@@ -3453,7 +3868,7 @@ class RPSArena(commands.Cog):
                 outcome = {
                     "token": token,
                     "record": record,
-                    "text": self._bridge_abort_text(record, cleared),
+                    "text": str((record or {}).get("text") or ""),
                     "cleared": cleared,
                     "failed": not cleared,
                 }
@@ -3467,7 +3882,7 @@ class RPSArena(commands.Cog):
                     outcome = {
                         "token": token,
                         "record": record,
-                        "text": self._bridge_abort_text(record, cleared),
+                        "text": str((record or {}).get("text") or ""),
                         "cleared": cleared,
                         "failed": not cleared,
                     }
@@ -3529,17 +3944,8 @@ class RPSArena(commands.Cog):
                     tables[token] = record
                     await cfg.bridge_tables.set(tables)
                     outcome = await self._bridge_commit_locked(guild, token)
-        if outcome is not None:
-            text = outcome["text"]
-            if outcome["failed"] and (outcome["record"] or {}).get("verdict"):
-                text += " 奖金发放失败，将在下次启动时补发。"
-            await self._edit_bridge_card(
-                guild,
-                outcome["record"] or {"token": token},
-                text,
-            )
-            if outcome["cleared"]:
-                self._bridge_forget(token)
+            if outcome is not None:
+                await self._finish_bridge_outcome(guild, outcome)
 
     def _bridge_final_text(
         self, entries: List[dict], fee: int, leftover: int, currency: str
@@ -3558,12 +3964,53 @@ class RPSArena(commands.Cog):
         lines.append(tail + "进入奖池。")
         return "\n".join(lines)
 
+    async def _finish_bridge_outcome(
+        self, guild: discord.Guild, outcome: dict
+    ) -> None:
+        """Deliver a table's last state once: a settled table gets its own
+        settlement panel with 再来一局, while an aborted table just closes its
+        waiting card. The caller holds the guild lock so delivery and removing
+        the stored table stay atomic."""
+        text = str(outcome.get("text") or "")
+        token = str(outcome.get("token") or "")
+        record = outcome.get("record") or {"token": token}
+        if outcome.get("failed"):
+            if record.get("verdict"):
+                text += " 奖金发放失败，将在下次启动时补发。"
+            else:
+                text += " 押注暂时无法退还，请联系管理员。"
+        settled = bool(record.get("verdict") and outcome.get("cleared"))
+        if settled:
+            posted = await self._post_bridge_final(guild, record, text)
+            await self._edit_bridge_card(
+                guild, record, "断桥已结束，结算见下方。" if posted else text
+            )
+        else:
+            await self._edit_bridge_card(guild, record, text)
+        if outcome.get("cleared"):
+            if settled:
+                await self._bridge_drop_verdict(guild, token)
+            self._bridge_forget(token)
+
+    async def _bridge_drop_verdict(self, guild: discord.Guild, token: str) -> None:
+        """A settled table stays stored until its final panel was attempted;
+        dropping it here closes the crash window between payout and delivery."""
+        if not token:
+            return
+        cfg = self.config.guild(guild)
+        tables = dict(await cfg.bridge_tables() or {})
+        current = tables.get(token)
+        if current is not None and current.get("verdict"):
+            tables.pop(token, None)
+            await cfg.bridge_tables.set(tables)
+
     async def _bridge_commit_locked(
         self, guild: discord.Guild, token: str
     ) -> dict:
         """Finish a table whose verdict is already written: replay the absolute
-        member values, pay the payout rows once, then remove the table only when
-        every payout cleared. The caller holds the guild lock."""
+        member values and pay the payout rows once. A cleared table stays stored
+        until _finish_bridge_outcome attempted its settlement panel. The caller
+        holds the guild lock."""
         cfg = self.config.guild(guild)
         tables = dict(await cfg.bridge_tables() or {})
         record = tables.get(token)
@@ -3635,9 +4082,14 @@ class RPSArena(commands.Cog):
                 fresh_tables[token] = record
                 await cfg.bridge_tables.set(fresh_tables)
         if cleared:
+            # Keep the paid table until its settlement panel was delivered so a
+            # crash right here is finished by recovery instead of losing it.
             fresh_tables = dict(await cfg.bridge_tables() or {})
-            fresh_tables.pop(token, None)
-            await cfg.bridge_tables.set(fresh_tables)
+            current = fresh_tables.get(token)
+            if current is not None:
+                record = {**current, "text": text}
+                fresh_tables[token] = record
+                await cfg.bridge_tables.set(fresh_tables)
         return {
             "token": token,
             "record": record,
@@ -3712,18 +4164,8 @@ class RPSArena(commands.Cog):
                         "failed": not cleared,
                     }
                 )
-        for outcome in outcomes:
-            text = outcome["text"]
-            if outcome["failed"]:
-                if (outcome["record"] or {}).get("verdict"):
-                    text += " 奖金发放失败，将在下次启动时补发。"
-                else:
-                    text += " 押注暂时无法退还，请联系管理员。"
-            await self._edit_bridge_card(
-                guild, outcome["record"] or {"token": outcome["token"]}, text
-            )
-            if outcome["cleared"]:
-                self._bridge_forget(outcome["token"])
+            for outcome in outcomes:
+                await self._finish_bridge_outcome(guild, outcome)
         await self._refresh(guild)
 
     async def _bridge_tick_recover(self, guild: discord.Guild) -> None:
@@ -3752,18 +4194,8 @@ class RPSArena(commands.Cog):
                         "failed": not cleared,
                     }
                 )
-        for outcome in outcomes:
-            text = outcome["text"]
-            if outcome["failed"]:
-                if (outcome["record"] or {}).get("verdict"):
-                    text += " 奖金发放失败，将在下次启动时补发。"
-                else:
-                    text += " 押注暂时无法退还，请联系管理员。"
-            await self._edit_bridge_card(
-                guild, outcome["record"] or {"token": outcome["token"]}, text
-            )
-            if outcome["cleared"]:
-                self._bridge_forget(outcome["token"])
+            for outcome in outcomes:
+                await self._finish_bridge_outcome(guild, outcome)
         if outcomes:
             await self._refresh(guild)
 
@@ -4537,6 +4969,11 @@ class RPSArena(commands.Cog):
                 if not cleared:
                     failed = True
                 self._bridge_quiet(token)
+            # Deliver while the panel channel is still configured: a settled
+            # table gets its 断桥 · 结算 panel before a successful close wipes
+            # channel_id/message_id.
+            for result in bridge_outcomes:
+                await self._finish_bridge_outcome(guild, result)
             if not failed:
                 found_token, witch_table = self._witch_for_guild(guild.id)
                 if witch_table is not None:
@@ -4559,15 +4996,6 @@ class RPSArena(commands.Cog):
             await self._end_invites(guild, data, "天梯已关闭", reopen=False)
         for record in settled:
             self._match_messages.pop(record.get("token"), None)
-        for result in bridge_outcomes:
-            text = result["text"]
-            if result["failed"]:
-                text += " 押注或奖金暂时无法结清，请联系管理员。"
-            await self._edit_bridge_card(
-                guild, result["record"] or {"token": result["token"]}, text
-            )
-            if result["cleared"]:
-                self._bridge_forget(result["token"])
         if failed or witch_failed:
             # The refunded matches left the counts changed even though the close was refused.
             await self._refresh(guild)
@@ -5846,111 +6274,42 @@ class RPSArena(commands.Cog):
                             )
                 self._witch_messages.pop(token, None)
 
-    @commands.hybrid_group(name="猜拳天梯", invoke_without_command=True)
+    @commands.hybrid_command(name="黑暗决斗")
     @commands.guild_only()
-    async def 猜拳天梯(self, ctx: commands.Context) -> None:
-        """猜拳天梯：石头剪刀布排位赛。"""
-        await ctx.send("请使用子命令：排行榜、我的战绩、每日领取、挑战、应战、取消挑战。")
-
-    @猜拳天梯.command(name="排行榜")
-    async def 排行榜(self, ctx: commands.Context) -> None:
-        """查看排行榜。"""
+    async def 黑暗决斗(self, ctx: commands.Context) -> None:
+        """打开黑暗决斗面板（个人、排行榜、猜拳、断桥、一桃杀三士）。"""
         if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+            await ctx.send("请使用斜杠命令 /黑暗决斗。")
             return
-        await self._on_leaderboard(ctx.interaction, command=True)
-
-    @猜拳天梯.command(name="我的战绩")
-    async def 我的战绩(self, ctx: commands.Context) -> None:
-        """查看本赛季战绩与今日救济金状态。"""
-        await ctx.defer(ephemeral=True)
-        await self._on_record(ctx)
-
-    @猜拳天梯.command(name="每日领取")
-    async def 每日领取(self, ctx: commands.Context) -> None:
-        """领取每日救济金。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
+        interaction = ctx.interaction
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
             return
-        await self._on_claim(ctx.interaction, command=True)
-
-    @猜拳天梯.command(name="挑战")
-    async def 挑战(self, ctx: commands.Context) -> None:
-        """发起挑战。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await self._on_challenge(ctx.interaction, command=True)
-
-    @猜拳天梯.command(name="应战")
-    async def 应战(self, ctx: commands.Context) -> None:
-        """应战他人的挑战。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await self._on_accept(ctx.interaction, command=True)
-
-    @猜拳天梯.command(name="取消挑战")
-    async def 取消挑战(self, ctx: commands.Context) -> None:
-        """取消自己等待应战的挑战。"""
-        await ctx.defer(ephemeral=True)
-        await self._cancel_challenge(ctx)
-
-    @commands.hybrid_group(name="断桥", invoke_without_command=True)
-    @commands.guild_only()
-    async def 断桥(self, ctx: commands.Context) -> None:
-        """断桥：3 到 8 人的多人对局。"""
-        await ctx.send("请使用子命令：开桌、加入、离桌、开始、取消。")
-
-    @断桥.command(name="开桌")
-    @app_commands.describe(等待="等待加入的分钟数（1 到 5）")
-    async def 断桥开桌(
-        self,
-        ctx: commands.Context,
-        等待: app_commands.Range[int, BRIDGE_WAIT_MIN, BRIDGE_WAIT_MAX] = BRIDGE_WAIT_DEFAULT,
-    ) -> None:
-        """开一桌断桥（等待 1 到 5 分钟，默认 2）。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await ctx.defer(ephemeral=True)
-        await self._bridge_open(ctx.interaction, int(等待), command=True)
-
-    @断桥.command(name="加入")
-    async def 断桥加入(self, ctx: commands.Context) -> None:
-        """加入当前的断桥桌。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await ctx.defer(ephemeral=True)
-        await self._bridge_join(ctx.interaction)
-
-    @断桥.command(name="离桌")
-    async def 断桥离桌(self, ctx: commands.Context) -> None:
-        """在等待阶段离开断桥桌并退回门票。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await ctx.defer(ephemeral=True)
-        await self._bridge_leave(ctx.interaction)
-
-    @断桥.command(name="开始")
-    async def 断桥开始(self, ctx: commands.Context) -> None:
-        """房主在至少 3 人时提前开始断桥。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await ctx.defer(ephemeral=True)
-        await self._bridge_start(ctx.interaction)
-
-    @断桥.command(name="取消")
-    async def 断桥取消(self, ctx: commands.Context) -> None:
-        """房主取消等待中的断桥桌并退回门票。"""
-        if ctx.interaction is None:
-            await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
-            return
-        await ctx.defer(ephemeral=True)
-        await self._bridge_cancel(ctx.interaction)
+        async with self._lock(guild):
+            if self._unloaded:
+                await self._reply(interaction, "天梯正在重启，请稍后再试。")
+                return
+            data = await self.config.guild(guild).all()
+            if not await self._on_current_panel(interaction, data, command=True):
+                return
+            panel_id = int(data.get("message_id") or 0)
+        view = self._track_view(HubHomeView(self, interaction.user.id, panel_id))
+        embed = _hub_embed(
+            "选择要前往的入口：\n"
+            "个人：赛季战绩与每日救济金\n"
+            "排行榜：本赛季积分排名\n"
+            "游戏：猜拳、断桥与一桃杀三士"
+        )
+        try:
+            await interaction.response.send_message(
+                embed=embed, view=view, ephemeral=True
+            )
+        except (discord.HTTPException, discord.InteractionResponded):
+            log.exception("rpsarena: could not open the duel hub")
+            self._temp_views.discard(view)
+            view.stop()
+            await self._reply(interaction, "无法打开黑暗决斗面板，请重试。")
 
     @commands.hybrid_group(name="一桃杀三士", invoke_without_command=True)
     @commands.guild_only()
