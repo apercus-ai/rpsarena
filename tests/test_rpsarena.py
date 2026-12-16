@@ -1352,6 +1352,19 @@ async def test_crashed_match_refunds():
     assert data["matches"] == {}
 
 
+async def confirm_transfer(uid, executed=False, target=None):
+    """Supply the outcome known by the fault injector, never by the balance."""
+    target = target or guild
+    lines, _ = await cog._review_transfer(target, "查询", "")
+    matches = [line for line in lines if line.startswith(f"<@{uid}> ")]
+    assert len(matches) == 1, lines
+    receipt = matches[0].split()[-1]
+    action = "已执行" if executed else "未执行"
+    _, token = await cog._review_transfer(target, action, receipt)
+    assert token is not None
+    assert (await cog._review_transfer(target, action, receipt))[1] is None
+
+
 async def test_failed_second_withdrawal_never_credits_accepter():
     await reset()
     await challenge(ALICE)
@@ -1377,6 +1390,8 @@ async def test_failed_second_withdrawal_never_credits_accepter():
     assert (await single_match())["p1"] == ALICE
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1000
+    await confirm_transfer(ALICE)
+    await confirm_transfer(BOB)
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
@@ -1469,6 +1484,7 @@ async def test_failed_refund_retries_only_the_unpaid_player():
     assert one(data)["cancelled"] is True
     assert one(data)["charged"] == [False, True]
     assert paid == [ALICE]
+    await confirm_transfer(BOB)
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
@@ -1485,7 +1501,7 @@ async def test_decided_match_is_never_refunded():
     assert (await single_match())["winner"] == ALICE
 
 
-async def test_payout_failure_pays_on_next_load():
+async def test_payout_failure_pays_after_confirmation():
     # R3: the ladder is written before the pot, so a payout failure leaves it consistent.
     await reset()
     challenge_inter = await challenge(ALICE)
@@ -1516,6 +1532,7 @@ async def test_payout_failure_pays_on_next_load():
     assert await member_conf(ALICE).wins() == 1
     assert await member_conf(BOB).losses() == 1
     assert "奖励发放失败" in message.embed.description
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1008
     assert await balance(BOB) == 990
@@ -2007,6 +2024,7 @@ async def test_season_crash_mid_payout_retries_only_unpaid():
     assert data["payouts"][0]["id"] == BOB
     assert data["payouts"][0]["rank"] == 2
 
+    await confirm_transfer(BOB)
     patch_guild_lookup()
     try:
         await cog._season_tick()
@@ -2023,8 +2041,7 @@ async def test_season_crash_mid_payout_retries_only_unpaid():
 
 
 async def test_season_does_not_pay_a_moved_balance():
-    # The payout intent survived a crash and a 领取 landed afterwards, so the balance is
-    # neither the pre-payout value nor the paid value: the share goes back to the pool.
+    # Neither pay nor release reserved funds without a confirmed result.
     await reset(
         balances={ALICE: 1200},
         season=1,
@@ -2058,12 +2075,8 @@ async def test_season_does_not_pay_a_moved_balance():
     data = await state()
     assert calls == []
     assert await balance(ALICE) == 1200
-    assert data["payouts"] == []
-    assert data["season"] == 1
-    assert data["pool"] == 1000
-    summary = channel.sent[-1]["content"]
-    assert f"1. <@{ALICE}> — " in summary
-    assert "退回奖池" in summary
+    assert data["payouts"][0]["paying"]
+    assert data["season"] == 1 and data["pool"] == 750
 
 
 async def test_old_season_ratings_do_not_count():
@@ -2332,12 +2345,14 @@ async def test_second_match_failed_withdrawal_refunds_only_challenger():
             await cog._accept(accept_inter, token)
         finally:
             bank.withdraw_credits = real_withdraw
+        await confirm_transfer(BOB, target=guild2)
+        await cog._recover_guild(guild2)
         data = await cfg2.all()
         assert data["matches"] == {}
         assert data["pending"] == {}
         assert await balance(CAROL) == 1000
         assert await balance(BOB) == 0
-        assert any("押注已退还" in text for text in texts(accept_inter))
+        assert any("扣款失败" in text for text in texts(accept_inter))
     finally:
         await bank.set_global(False)
 
@@ -2466,6 +2481,7 @@ async def test_close_cancelled_match_settles_nothing():
     assert message.edits == edits
     assert len(challenge_inter.outbox) == out_before
 
+    await confirm_transfer(BOB)
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
@@ -2769,6 +2785,8 @@ async def test_refund_intent_pays_once_after_crash():
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
+    await confirm_transfer(ALICE, True)
+    await cog._recover_guild(guild)
     assert (await state())["matches"] == {}
 
 
@@ -2790,8 +2808,8 @@ async def test_refund_moved_balance_pays_nothing_and_logs():
         release_logs(handler)
     assert await balance(ALICE) == 1050
     assert await balance(BOB) == 1000
-    assert (await state())["matches"] == {}
-    assert any("moved" in record.getMessage() for record in handler.records)
+    assert (await single_match())["refunding"] == [True, False]
+    assert any("unresolved" in record.getMessage() for record in handler.records)
 
 
 async def test_prize_intent_pays_once_after_crash():
@@ -2818,6 +2836,8 @@ async def test_prize_intent_pays_once_after_crash():
     assert (await single_match())["paying"] is True
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1008
+    await confirm_transfer(ALICE, True)
+    await cog._recover_guild(guild)
     assert (await state())["matches"] == {}
 
 
@@ -2830,8 +2850,8 @@ async def test_prize_moved_balance_pays_nothing_and_logs():
     finally:
         release_logs(handler)
     assert await balance(ALICE) == 950
-    assert (await state())["matches"] == {}
-    assert any("moved" in record.getMessage() for record in handler.records)
+    assert (await single_match())["paying"]
+    assert any("unresolved" in record.getMessage() for record in handler.records)
 
 
 async def test_season_payout_intent_pays_once_after_crash():
@@ -2860,6 +2880,7 @@ async def test_season_payout_intent_pays_once_after_crash():
     assert len(data["payouts"]) == 1
     assert data["payouts"][0]["paying"] is True
 
+    await confirm_transfer(ALICE, True)
     patch_guild_lookup()
     try:
         await cog._season_tick()
@@ -2911,6 +2932,7 @@ async def test_already_paid_payout_still_dms_its_code():
             }
         ],
     )
+    await confirm_transfer(ALICE, True)
     bot.get_user = lambda user_id: members.get(user_id)
     patch_guild_lookup()
     try:
@@ -3533,11 +3555,12 @@ async def test_failed_payout_recovery_rewrites_public_message():
         await asyncio.wait_for(task, 5)
     finally:
         bank.deposit_credits = real_deposit
-    assert message.embed.description == expected + " 奖励发放失败，将在下次启动时补发。"
+    assert message.embed.description == expected + " 奖励发放失败或结果待核对，请联系管理员。"
     stored = await single_match()
     assert stored["winner"] == ALICE
     assert stored["paying"] is True
     assert stored.get("text") == expected
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     data = await state()
     assert data["matches"] == {}
@@ -3569,6 +3592,7 @@ async def test_verdict_crash_recovery_rewrites_public_message():
     await reset(matches={"crash": recorded}, balances={ALICE: 990, BOB: 990}, pool=2)
     public = FakeMessage(777002)
     channel.messages[777002] = public
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     assert (await state())["matches"] == {}
     assert await balance(ALICE) == 1008
@@ -4011,6 +4035,7 @@ async def test_second_settle_call_moves_no_fee():
     assert await balance(BOB) == 990
     assert one(data)["winner"] == ALICE
     assert one(data)["fee"] == 2
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     assert (await state())["matches"] == {}
     assert await balance(ALICE) == 1008
@@ -4259,12 +4284,12 @@ async def test_unpaid_verdict_keeps_failure_note():
     await bank.deposit_credits(members[ALICE], 200)
     await cog._recover_guild(guild)
     data = await state()
-    assert data["matches"] == {}
+    assert one(data)["paying"] and not one(data).get("paid")
     assert await balance(ALICE) == 1190
     assert await balance(BOB) == 990
     assert "奖励发放失败" in message.embed.description
 
-    # The same failure without a moved balance is paid and shows the success text.
+    # Only an explicit negative acknowledgement permits another attempt.
     await reset()
     challenge_inter, accept_inter, task, record = await start_match(ALICE, BOB)
     message = match_message(record)
@@ -4276,6 +4301,7 @@ async def test_unpaid_verdict_keeps_failure_note():
         await asyncio.wait_for(task, 5)
     finally:
         bank.deposit_credits = real_deposit
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1008
     assert "奖励发放失败" not in message.embed.description
@@ -4593,7 +4619,8 @@ async def test_close_during_post_with_failed_refund_keeps_record():
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 990
 
-    # A later retry with a working bank refunds the rest and ends on the cancel text.
+    # Confirm the failed deposit before allowing a new refund.
+    await confirm_transfer(BOB)
     await cog._close(type("Ctx", (), {"guild": guild})())
     assert (await state())["matches"] == {}
     assert await balance(BOB) == 1000
@@ -4802,6 +4829,7 @@ async def crash_accept_after(withdrawal, *, close=False):
     finally:
         bank.withdraw_credits = real_withdraw
     if close:
+        await confirm_transfer(ALICE if withdrawal == 1 else BOB, True)
         await cog._close(type("Ctx", (), {"guild": guild})())
     return accept_inter
 
@@ -4814,6 +4842,8 @@ async def test_crash_after_first_withdrawal_refunds_once():
     assert record["charged"] == [False, False]
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1000
+    await cog._recover_guild(guild)
+    await confirm_transfer(ALICE, True)
     await cog._recover_guild(guild)
     data = await state()
     assert data["matches"] == {}
@@ -4830,6 +4860,8 @@ async def test_crash_after_second_withdrawal_refunds_both_once():
     assert record["charged"] == [True, False]
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 990
+    await cog._recover_guild(guild)
+    await confirm_transfer(BOB, True)
     await cog._recover_guild(guild)
     data = await state()
     assert data["matches"] == {}
@@ -4900,6 +4932,7 @@ async def test_intent_without_withdrawal_refunds_nothing():
         "taking": [True, False],
     }
     await reset(matches={"intent": recorded}, balances={ALICE: 1000, BOB: 1000})
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     data = await state()
     assert data["matches"] == {}
@@ -4938,10 +4971,11 @@ async def test_failed_withdrawal_and_reset_refunds_nothing():
         driver.set = real_set
         bank.withdraw_credits = real_withdraw
     data = await state()
-    assert data["matches"] == {}
+    assert one(data)["taking"][0]
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
-    assert any("押注已退还" in text for text in texts(accept_inter))
+    assert any("扣款失败" in text for text in texts(accept_inter))
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
@@ -5001,6 +5035,7 @@ async def test_crash_before_withdrawal_intent_only():
     assert record["taking"] == [True, False]
     assert record["charged"] == [False, False]
     assert await balance(ALICE) == 1000
+    await confirm_transfer(ALICE)
     await cog._recover_guild(guild)
     data = await state()
     assert data["matches"] == {}
@@ -5041,7 +5076,7 @@ async def test_mint_replay_refused():
         finally:
             release_logs(handler)
         data = await state()
-        assert data["matches"] == {}
+        assert one(data)["taking"][0]
         assert await balance(ALICE) == expected
         assert await balance(BOB) == 1000
         assert sum(1 for r in handler.records if "unresolved" in r.getMessage()) == 1
@@ -5775,6 +5810,7 @@ async def test_season_dm_recovery_sends_the_same_code_once():
         ],
         codes={"1": ["CODE-ONE", "CODE-TWO"]},
     )
+    await confirm_transfer(ALICE, True)
     bot.get_user = lambda user_id: members.get(user_id)
     patch_guild_lookup()
     try:
@@ -6959,7 +6995,7 @@ async def test_accept_command_view_store_start():
     view.stop()
 
 
-async def test_coded_entry_moved_balance_returns_to_pool():
+async def test_coded_entry_waits_for_confirmation():
     await reset(
         balances={ALICE: 1100},
         season=1,
@@ -6979,15 +7015,12 @@ async def test_coded_entry_moved_balance_returns_to_pool():
     )
     await cog._settle_season(guild)
     data = await state()
-    assert data["payouts"] == []
+    assert data["payouts"][0]["paying"]
     assert data["codes"] == {"1": ["CODE-ONE"]}
-    assert data["pool"] == 350
+    assert data["pool"] == 100
     assert await balance(ALICE) == 1100
 
-    await set_ranking(200, 1)(BOB)
-    await member_conf(BOB).season.set(1)
-    await cog.config.guild(guild).pool.set(100)
-    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    await confirm_transfer(ALICE, True)
     bot.get_user = lambda user_id: members.get(user_id)
     patch_guild_lookup()
     try:
@@ -6995,7 +7028,7 @@ async def test_coded_entry_moved_balance_returns_to_pool():
     finally:
         unpatch_guild_lookup()
         del bot.get_user
-    assert members[BOB].dms == [code_dm("CODE-ONE")]
+    assert not members[BOB].dms and members[ALICE].dms == [code_dm("CODE-ONE")]
     assert (await state())["codes"] == {}
 
 
@@ -7562,13 +7595,15 @@ async def test_invite_accept_money_refund_and_concurrency():
         await press(alice_inv.view, "接受挑战", fail_inter)
     finally:
         bank.withdraw_credits = real_withdraw
-    assert any("扣款失败，押注已退还" in t for t in texts(fail_inter))
+    assert any("扣款失败" in t for t in texts(fail_inter))
     assert await balance(ALICE) == 1000
     assert await balance(BOB) == 1000
     assert (await state())["pending"] == {}
-    assert (await state())["matches"] == {}
     assert bob_inv.embed.title == "挑战已取消"
     assert alice_inv.embed.title == "扣款失败，挑战已取消"
+    await confirm_transfer(BOB)
+    await cog._recover_guild(guild)
+    assert (await state())["matches"] == {}
 
     # 3-tie refund via one-click accept.
     await reset()
@@ -8335,7 +8370,39 @@ async def test_popup_buttons_grey_after_reload():
     assert "复仇暂不可用" in loser_view.embed.footer.text
     cog._unloaded = False
 
+async def test_review_command_is_scoped_and_receipts_are_single_use():
+    uncertain = dict(CRASHED, winner=ALICE, prize=18, paying=True)
+    live = dict(CRASHED, token="live", p1=CAROL, p2=DAVE)
+    await reset(matches={"crash": uncertain, "live": live}, balances={ALICE: 970})
+    ctx = FakeCtx(guild, channel, members[BOB])
+
+    async def review(*args):
+        await cog.review_transfer.callback(cog, ctx, *args)
+        return ctx.sent[-1].content
+
+    result = await review()
+    assert f"<@{ALICE}> +18" in result
+    receipt = result.split()[-1]
+    assert receipt in await review("查询")
+    assert "已记录" in await review("未执行", receipt)
+    assert "没有匹配" in await review("未执行", receipt)
+    assert (await state())["matches"] == {"live": live}
+    assert await balance(ALICE) == 988
+
+
+async def test_ambiguous_season_payout_does_not_release_prize_or_code():
+    for value in (1000, 1250, 980):
+        row = dict(id=ALICE, rank=1, amount=250, code="CODE", paying=True, before=1000)
+        await reset(balances={ALICE: value}, pool=750, payouts=[row])
+        await cog._settle_season(guild)
+        data = await state()
+        assert data["payouts"] == [row] and data["pool"] == 750
+        assert await balance(ALICE) == value and not members[ALICE].dms
+
+
 TESTS = (
+    test_review_command_is_scoped_and_receipts_are_single_use,
+    test_ambiguous_season_payout_does_not_release_prize_or_code,
     test_load_and_admin_checks,
     test_two_zero_sweep_settles_once,
     test_strong_win_gains_less_than_upset,
@@ -8369,7 +8436,7 @@ TESTS = (
     test_moved_winner_balance_still_gets_prize,
     test_failed_refund_retries_only_the_unpaid_player,
     test_decided_match_is_never_refunded,
-    test_payout_failure_pays_on_next_load,
+    test_payout_failure_pays_after_confirmation,
     test_close_refunds_live_match_whose_balance_moved,
     test_unload_disables_panel_buttons,
     test_challenge_opens_stake_modal,
@@ -8531,7 +8598,7 @@ TESTS = (
     test_prefix_commands_never_defer,
     test_command_pipeline,
     test_accept_command_view_store_start,
-    test_coded_entry_moved_balance_returns_to_pool,
+    test_coded_entry_waits_for_confirmation,
     test_coded_entry_cap_returns_to_pool,
     test_revenge_popups_and_accept_starts_new_match,
     test_revenge_decline_notifies_loser,
