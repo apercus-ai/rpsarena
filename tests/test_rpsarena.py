@@ -554,6 +554,7 @@ async def reset(*, balances=None, **overrides):
     rpsarena.WAIT_UNIT = 60
     rpsarena.THROW_TIMEOUT = 20.0
     rpsarena.REVENGE_TIMEOUT = 60.0
+    rpsarena.REVENGE_NOTICE_TTL = 15
     rpsarena.MIN_TTL = 60
 
 
@@ -7195,6 +7196,7 @@ async def test_revenge_decline_notifies_loser():
 
     await reset()
     rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
     challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
     loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
     loser_click = FakeInteraction(members[ALICE])
@@ -7207,6 +7209,11 @@ async def test_revenge_decline_notifies_loser():
     # The rejection also reaches the loser as a direct ephemeral prompt.
     assert any("对方拒绝了您的复仇申请" in text for text in texts(loser_click))
     assert loser_view.message.view is None
+    # The direct prompt is transient: it self-deletes after REVENGE_NOTICE_TTL.
+    prompt = loser_click.followup.sent_handles[-1]
+    assert prompt.deleted is False
+    await asyncio.sleep(0.5)
+    assert prompt.deleted is True
     assert (await state())["matches"] == {}
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
@@ -7233,6 +7240,7 @@ async def test_revenge_cancel_notifies_winner():
 
     await reset()
     rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
     challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
     loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
     loser_click = FakeInteraction(members[ALICE])
@@ -7248,10 +7256,35 @@ async def test_revenge_cancel_notifies_winner():
     assert "败方已取消复仇申请" in dialog.message.embed.description
     assert "已取消复仇申请" in loser_view.embed.description
     assert loser_view.message.view is None
+    # The winner's answered dialog (notice included) is transient now.
+    await asyncio.sleep(0.5)
+    assert dialog.message.deleted is True
     # Nothing started and no money moved.
     assert (await state())["matches"] == {}
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
+
+
+async def test_revenge_cancel_reaches_winner_without_dialog():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    # The winner's dialog message is gone; the cancellation becomes a fresh
+    # transient followup on the winner's original interaction.
+    dialog.message = None
+    await press(loser_view, "取消复仇", loser_click)
+    assert cog._revenges == {}
+    assert any("败方已取消复仇申请" in text for text in texts(accept_inter))
+    notice = accept_inter.followup.sent_handles[-1]
+    await asyncio.sleep(0.5)
+    assert notice.deleted is True
 
 
 async def test_revenge_double_press_sends_one_offer():
@@ -8780,6 +8813,7 @@ TESTS = (
     test_revenge_decline_notifies_loser,
     test_revenge_timeout_notifies_loser,
     test_revenge_cancel_notifies_winner,
+    test_revenge_cancel_reaches_winner_without_dialog,
     test_revenge_double_press_sends_one_offer,
     test_revenge_expire_backs_off_after_accept_claims,
     test_revenge_decline_reaches_loser_without_popup,

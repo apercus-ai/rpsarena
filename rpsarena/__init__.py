@@ -28,6 +28,10 @@ K_FACTOR = 32
 MAX_CONCURRENT_MATCHES = 10
 PENDING_CAP = 25
 REVENGE_TIMEOUT = 60.0
+# Transient revenge notices (the rejection prompt to the loser and the
+# cancellation notice to the winner) self-delete after this many seconds —
+# deliberately shorter than the guild-wide TTL floor.
+REVENGE_NOTICE_TTL = 15
 MIN_TTL = 60
 DEFAULT_TTL = 60
 MAX_TTL = 600
@@ -1163,14 +1167,16 @@ class RPSArena(commands.Cog):
     ) -> None:
         """Delete an ephemeral message after the TTL. Ephemeral cleanup rides the
         interaction webhook, so it stops working once the token expires; a miss is fine.
-        A caller may pass a shorter ttl; the guild's 0 (disabled) setting still wins."""
+        An explicit ttl overrides the guild setting — transient notices use it to
+        vanish faster than the guild-wide policy (which also clamps at MIN_TTL,
+        far above their short lifetime)."""
         guild = getattr(interaction, "guild", None)
-        configured = await self._guild_ttl(guild)
-        if configured <= 0:
+        if ttl is None:
+            ttl = await self._guild_ttl(guild)
+        if ttl <= 0:
             return
-        delay = configured if ttl is None else min(configured, int(ttl))
         task = asyncio.create_task(
-            self._ttl_ephemeral_sweep(interaction, handle, delay)
+            self._ttl_ephemeral_sweep(interaction, handle, ttl)
         )
         self._ttl_followups.add(task)
         task.add_done_callback(self._ttl_followups.discard)
@@ -1206,27 +1212,33 @@ class RPSArena(commands.Cog):
 
     async def _winner_note(self, offer: dict, text: str) -> None:
         """Tell the winner something about the offer: append it to their confirm
-        dialog (buttons disabled) when that is still around, else a fresh followup."""
+        dialog (buttons disabled) when that is still around, else a fresh followup.
+        Either way the notice is transient and self-deletes after
+        REVENGE_NOTICE_TTL seconds."""
         dialog = offer.get("response_view")
         handle = dialog.message if dialog is not None else None
         embed = offer.get("confirm_embed")
+        interaction = offer.get("winner_interaction")
         if dialog is not None:
             for child in dialog.children:
                 child.disabled = True
         if embed is not None:
             embed.description = (embed.description or "") + f"\n{text}"
-        try:
-            if handle is not None:
+        if handle is not None:
+            try:
                 await handle.edit(embed=embed, view=dialog)
+            except Exception:
+                log.debug("rpsarena: could not edit the revenge dialog")
+            else:
+                await self._ttl_ephemeral(interaction, handle, ttl=REVENGE_NOTICE_TTL)
                 return
-        except Exception:
-            log.debug("rpsarena: could not edit the revenge dialog")
-        interaction = offer.get("winner_interaction")
         if interaction is not None:
             try:
-                await interaction.followup.send(text, ephemeral=True)
+                notice = await interaction.followup.send(text, ephemeral=True)
             except Exception:
                 log.debug("rpsarena: could not reach the revenge winner")
+            else:
+                await self._ttl_ephemeral(interaction, notice, ttl=REVENGE_NOTICE_TTL)
 
     def _panel_channel(self, guild: discord.Guild, data: dict):
         return guild.get_channel(int(data.get("channel_id") or 0))
@@ -4639,7 +4651,9 @@ class RPSArena(commands.Cog):
                     except Exception:
                         log.debug("rpsarena: could not reach the revenge loser")
                     else:
-                        await self._ttl_ephemeral(loser_side, handle)
+                        await self._ttl_ephemeral(
+                            loser_side, handle, ttl=REVENGE_NOTICE_TTL
+                        )
             else:
                 await self._reply(interaction, "该复仇申请已失效。")
             return
