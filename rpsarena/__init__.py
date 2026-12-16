@@ -682,6 +682,7 @@ class RPSArena(commands.Cog):
         self._views: Dict[int, ArenaView] = {}
         self._again = NextChallengeView(self)
         self._rematch = bridge.BridgeRematchView(self, timeout=None)
+        self._witch_again = witch.WitchAgainView(self, timeout=None)
         self._challenges: Dict[Tuple[int, str], discord.Interaction] = {}
         self._expiry: Dict[Tuple[int, str], asyncio.Task] = {}
         self._recovery_task: Optional[asyncio.Task] = None
@@ -731,6 +732,9 @@ class RPSArena(commands.Cog):
         if self._rematch.is_finished():
             self._rematch = bridge.BridgeRematchView(self, timeout=None)
         self.bot.add_view(self._rematch)
+        if self._witch_again.is_finished():
+            self._witch_again = witch.WitchAgainView(self, timeout=None)
+        self.bot.add_view(self._witch_again)
         if self._season_task is not None and not self._season_task.done():
             self._season_task.cancel()
         waiting = []
@@ -772,6 +776,13 @@ class RPSArena(commands.Cog):
                 await self._bridge_recover_guild(guild)
             if data.get("witch_table"):
                 await self._witch_recover_guild(guild, data.get("witch_table") or {})
+                if not self._unloaded:
+                    try:
+                        leftover = bool(await self.config.guild(guild).witch_table())
+                    except Exception:
+                        leftover = False
+                    if leftover and not self._witch_for_guild(guild.id)[0]:
+                        self._witch_schedule_orphan_retry(guild)
             # One refresh pass per load moves an existing panel to the current
             # button layout; the recovery above may already have edited it.
             await self._refresh(guild)
@@ -800,6 +811,13 @@ class RPSArena(commands.Cog):
                     await self._bridge_recover_guild(guild)
                 if data.get("witch_table"):
                     await self._witch_recover_guild(guild, data.get("witch_table") or {})
+                    if not self._unloaded:
+                        try:
+                            leftover = bool(await self.config.guild(guild).witch_table())
+                        except Exception:
+                            leftover = False
+                        if leftover and not self._witch_for_guild(guild.id)[0]:
+                            self._witch_schedule_orphan_retry(guild)
                 for token, pending in list(self._witch_pending_results.items()):
                     if int(pending.get("guild_id") or 0) == guild_id:
                         self._witch_schedule_pending_retry(guild, token)
@@ -831,6 +849,7 @@ class RPSArena(commands.Cog):
         self._unloaded = True
         self._again.stop()
         self._rematch.stop()
+        self._witch_again.stop()
         for view in list(self._round_views):
             view.stop()
             for event in view.round.events.values():
@@ -840,9 +859,6 @@ class RPSArena(commands.Cog):
             view.stop()
         self._accept_views.clear()
         for view in list(self._temp_views):
-            retire = getattr(view, "retire_on_unload", None)
-            if retire is not None:
-                asyncio.create_task(retire())
             view.stop()
         self._temp_views.clear()
         for task in list(self._expiry.values()):
@@ -5228,8 +5244,39 @@ class RPSArena(commands.Cog):
                 "rpsarena: could not retry the witch result in guild %s", guild.id
             )
 
+    def _witch_schedule_orphan_retry(self, guild: discord.Guild) -> None:
+        if self._unloaded:
+            return
+        task = asyncio.create_task(self._witch_retry_orphan(guild))
+        self._witch_retry_tasks.add(task)
+        task.add_done_callback(self._witch_retry_tasks.discard)
+
+    async def _witch_retry_orphan(self, guild: discord.Guild) -> None:
+        try:
+            for delay in (1.0, 3.0, 10.0):
+                await asyncio.sleep(delay)
+                if self._unloaded:
+                    return
+                async with self._lock(guild):
+                    data = await self.config.guild(guild).all()
+                    if not data.get("witch_table"):
+                        return
+                    if self._witch_for_guild(guild.id)[0]:
+                        return
+                    if await self._witch_retry_orphan_locked(
+                        guild, data, text="毒桃宴因重启取消。"
+                    ):
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "rpsarena: could not retry the orphan witch table in guild %s",
+                guild.id,
+            )
+
     async def _witch_retry_orphan_locked(
-        self, guild: discord.Guild, data: dict
+        self, guild: discord.Guild, data: dict, *, text: str = "毒桃宴已取消。"
     ) -> bool:
         """Retry clearing a stored table that no longer has a live in-memory table.
 
@@ -5252,7 +5299,7 @@ class RPSArena(commands.Cog):
                 return False
             data["witch_table"] = {}
             return True
-        if not await self._witch_retire_stored_card(guild, stored):
+        if not await self._witch_retire_stored_card(guild, stored, text):
             return False
         if not await self._witch_clear_token(guild, token):
             return False
@@ -5659,7 +5706,13 @@ class RPSArena(commands.Cog):
                             expire_task.cancel()
                         table["players"] = [int(table["host_id"]), user_id]
                         table["state"] = "choosing"
-                        persisted = await self._witch_persist(guild, table)
+                        try:
+                            persisted = await self._witch_persist(guild, table)
+                        except BaseException:
+                            await self._witch_abort_locked(
+                                guild, found_token, "毒桃宴已取消。"
+                            )
+                            raise
                         if self._unloaded:
                             await self._witch_abort_locked(
                                 guild, found_token, "天梯正在重启，请稍后再试。"
@@ -5690,86 +5743,113 @@ class RPSArena(commands.Cog):
         delivered = []
         failed_text = ""
         if reserved:
-            for player_id, picker_interaction in picker_targets:
-                if picker_interaction is None:
-                    failed_text = "无法发送私密下毒消息，毒桃宴取消。"
-                    break
-                view = witch.WitchPoisonView(self, found_token, player_id)
+            try:
+                for player_id, picker_interaction in picker_targets:
+                    if picker_interaction is None:
+                        failed_text = "无法发送私密下毒消息，毒桃宴取消。"
+                        break
+                    view = witch.WitchPoisonView(self, found_token, player_id)
+                    try:
+                        handle = await picker_interaction.followup.send(
+                            "女巫端上 9 颗桃子。悄悄选一颗下毒，别让对家看见。",
+                            view=view,
+                            ephemeral=True,
+                        )
+                    except Exception:
+                        log.exception(
+                            "rpsarena: could not send the poison picker in guild %s",
+                            guild.id,
+                        )
+                        failed_text = "无法发送私密下毒消息，毒桃宴取消。"
+                        break
+                    view.message = handle
+                    delivered.append((player_id, view, handle))
+                    alive = False
+                    async with self._lock(guild):
+                        if (
+                            not self._unloaded
+                            and self._witch_tables.get(found_token) is table
+                        ):
+                            if (
+                                player_id not in (table.get("poisons") or {})
+                                and table.get("state") == "choosing"
+                            ):
+                                deadline = time.monotonic() + float(
+                                    WITCH_POISON_TIMEOUT
+                                )
+                                table.setdefault("poison_deadlines", {})[player_id] = (
+                                    deadline
+                                )
+                                table["picker_views"][player_id] = view
+                                table["picker_handles"][player_id] = handle
+                                table.setdefault("poison_tasks", {})[player_id] = (
+                                    asyncio.create_task(
+                                        self._witch_poison_timeout(
+                                            guild, found_token, player_id, deadline
+                                        )
+                                    )
+                                )
+                            alive = True
+                    if not alive:
+                        self._witch_disable_view(view)
+                        try:
+                            await handle.edit(content="毒桃宴已取消。", view=view)
+                        except Exception:
+                            log.debug(
+                                "rpsarena: could not retire the late poison picker"
+                            )
+                        failed_text = (
+                            "天梯正在重启，请稍后再试。"
+                            if self._unloaded
+                            else "这桌毒桃宴已经结束了。"
+                        )
+                        break
+                    await self._ttl_ephemeral(picker_interaction, handle)
+                async with self._lock(guild):
+                    if self._unloaded:
+                        await self._witch_abort_locked(
+                            guild, found_token, "天梯正在重启，请稍后再试。"
+                        )
+                        await self._witch_retire_delivered(
+                            delivered, "毒桃宴已取消。"
+                        )
+                        reply = "天梯正在重启，请稍后再试。"
+                    elif self._witch_tables.get(found_token) is not table:
+                        await self._witch_retire_delivered(
+                            delivered, "毒桃宴已取消。"
+                        )
+                        reply = failed_text or "这桌毒桃宴已经结束了。"
+                    elif failed_text:
+                        await self._witch_abort_locked(
+                            guild, found_token, failed_text
+                        )
+                        reply = failed_text
+                    elif table is not None and table.get("state") == "choosing":
+                        await self._edit_witch_card(
+                            guild,
+                            table,
+                            "女巫正在下毒，等待两位客人选完。",
+                            view=None,
+                        )
+                        reply = "已赴宴，女巫正在下毒。"
+                    else:
+                        reply = "已赴宴，毒桃宴已开席。"
+            except BaseException:
                 try:
-                    handle = await picker_interaction.followup.send(
-                        "女巫端上 9 颗桃子。悄悄选一颗下毒，别让对家看见。",
-                        view=view,
-                        ephemeral=True,
+                    async with self._lock(guild):
+                        if self._witch_tables.get(found_token) is table:
+                            await self._witch_abort_locked(
+                                guild, found_token, "毒桃宴已取消。"
+                            )
+                    await self._witch_retire_delivered(
+                        delivered, "毒桃宴已取消。"
                     )
                 except Exception:
                     log.exception(
-                        "rpsarena: could not send the poison picker in guild %s",
+                        "rpsarena: could not abort an interrupted witch join in guild %s",
                         guild.id,
                     )
-                    failed_text = "无法发送私密下毒消息，毒桃宴取消。"
-                    break
-                view.message = handle
-                delivered.append((player_id, view, handle))
-                alive = False
-                async with self._lock(guild):
-                    if (
-                        not self._unloaded
-                        and self._witch_tables.get(found_token) is table
-                    ):
-                        if (
-                            player_id not in (table.get("poisons") or {})
-                            and table.get("state") == "choosing"
-                        ):
-                            deadline = time.monotonic() + float(WITCH_POISON_TIMEOUT)
-                            table.setdefault("poison_deadlines", {})[player_id] = (
-                                deadline
-                            )
-                            table["picker_views"][player_id] = view
-                            table["picker_handles"][player_id] = handle
-                            table.setdefault("poison_tasks", {})[player_id] = (
-                                asyncio.create_task(
-                                    self._witch_poison_timeout(
-                                        guild, found_token, player_id, deadline
-                                    )
-                                )
-                            )
-                        alive = True
-                if not alive:
-                    self._witch_disable_view(view)
-                    try:
-                        await handle.edit(content="毒桃宴已取消。", view=view)
-                    except Exception:
-                        log.debug("rpsarena: could not retire the late poison picker")
-                    failed_text = (
-                        "天梯正在重启，请稍后再试。"
-                        if self._unloaded
-                        else "这桌毒桃宴已经结束了。"
-                    )
-                    break
-                await self._ttl_ephemeral(picker_interaction, handle)
-            async with self._lock(guild):
-                if self._unloaded:
-                    await self._witch_abort_locked(
-                        guild, found_token, "天梯正在重启，请稍后再试。"
-                    )
-                    await self._witch_retire_delivered(delivered, "毒桃宴已取消。")
-                    reply = "天梯正在重启，请稍后再试。"
-                elif self._witch_tables.get(found_token) is not table:
-                    await self._witch_retire_delivered(delivered, "毒桃宴已取消。")
-                    reply = failed_text or "这桌毒桃宴已经结束了。"
-                elif failed_text:
-                    await self._witch_abort_locked(guild, found_token, failed_text)
-                    reply = failed_text
-                elif table is not None and table.get("state") == "choosing":
-                    await self._edit_witch_card(
-                        guild,
-                        table,
-                        "女巫正在下毒，等待两位客人选完。",
-                        view=None,
-                    )
-                    reply = "已赴宴，女巫正在下毒。"
-                else:
-                    reply = "已赴宴，毒桃宴已开席。"
+                raise
         await self._reply(interaction, reply)
 
     async def _witch_cancel(

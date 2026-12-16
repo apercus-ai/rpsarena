@@ -42,6 +42,8 @@ async def setup():
 
 
 async def reset(**overrides):
+    if cog._witch_again.is_finished():
+        cog._witch_again = rules.WitchAgainView(cog, timeout=None)
     for token, table in list(cog._witch_tables.items()):
         cog._witch_stop_locked(token, table)
     for task in list(cog._witch_retry_tasks):
@@ -1180,7 +1182,7 @@ async def test_deleted_pending_result_is_reposted_and_unblocks_hosting():
     assert next(iter(cog._witch_tables.values()))["host_id"] == CAROL
 
 
-async def test_unload_disables_published_rematch_button():
+async def test_unload_keeps_published_rematch_button_working():
     await reset()
     host_inter, join_inter, table, card = await start_game(
         ALICE, BOB, poison1=1, poison2=2, first=ALICE
@@ -1189,10 +1191,121 @@ async def test_unload_disables_published_rematch_button():
     result_view = card.view
     assert isinstance(result_view, rules.WitchAgainView)
     description = card.embed.description
-    cog.cog_unload()
-    await asyncio.sleep(0)
-    assert all(child.disabled for child in result_view.children)
+    result_view.stop()  # the per-message view timed out or was unloaded
+
+    fallback = cog._witch_again
+    assert fallback.players == frozenset()
+    assert fallback.is_persistent()
+    panel_button = next(
+        item
+        for item in result_view.children
+        if getattr(item, "label", None) == "再来一局"
+    )
+    fallback_button = next(
+        item
+        for item in fallback.children
+        if getattr(item, "label", None) == "再来一局"
+    )
+    assert (
+        panel_button.custom_id
+        == fallback_button.custom_id
+        == "rpsarena_witch_again"
+    )
+
+    outsider = interaction(CAROL)
+    outsider.message = card
+    await base.press(fallback, "再来一局", outsider)
+    assert any("不是你参加" in text for text in base.texts(outsider))
+    assert cog._witch_tables == {}
+
+    rematch = interaction(BOB)
+    rematch.message = card
+    await base.press(fallback, "再来一局", rematch)
+    assert any("毒桃宴已摆下" in text for text in base.texts(rematch))
+    assert len(cog._witch_tables) == 1
+    new_token, new_table = next(iter(cog._witch_tables.items()))
+    assert new_table["host_id"] == BOB
+    assert new_table["state"] == "waiting"
     assert card.embed.description == description
+    assert not fallback.is_finished()
+    await cog._witch_cancel(interaction(BOB), new_token)
+    assert cog._witch_tables == {}
+
+
+async def test_recovery_schedules_orphan_retry_after_card_fetch_failure():
+    await reset()
+    await open_table(ALICE)
+    token, table = next(iter(cog._witch_tables.items()))
+    card = cog._witch_messages[token]
+    cog.cog_unload()
+    original = channel.fetch_message
+    calls = {"count": 0}
+
+    async def flaky(message_id):
+        if message_id == card.id and calls["count"] == 0:
+            calls["count"] += 1
+            raise RuntimeError("discord down")
+        return await original(message_id)
+
+    channel.fetch_message = flaky
+    fresh = rpsarena.RPSArena(base.bot)
+    base.patch_guild_lookup()
+    try:
+        await fresh.cog_load()
+        assert (await base.state())["witch_table"]["token"] == token
+
+        async def cleared():
+            return (await base.state())["witch_table"] == {}
+
+        await wait_until(cleared, timeout=4.0, label="orphan rescue retry")
+        assert "毒桃宴因重启取消" in (card.embed.description or "")
+        assert card.view is None
+    finally:
+        channel.fetch_message = original
+        base.unpatch_guild_lookup()
+        fresh.cog_unload()
+
+
+async def test_cancelled_join_aborts_table_and_retires_pickers():
+    await reset()
+    host_inter = await open_table(ALICE)
+    bob_inter = interaction(BOB)
+    original_send = bob_inter.followup.send
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def slow_send(*args, **kwargs):
+        entered.set()
+        await gate.wait()
+        return await original_send(*args, **kwargs)
+
+    bob_inter.followup.send = slow_send
+    join_task = asyncio.create_task(cog._witch_join(bob_inter))
+    try:
+        await wait_until(entered.is_set, label="bob picker send started")
+        token, _table = next(iter(cog._witch_tables.items()))
+        card = cog._witch_messages[token]
+        join_task.cancel()
+        try:
+            await asyncio.wait_for(join_task, timeout=1.0)
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("join task should be cancelled")
+        assert cog._witch_tables == {}
+        assert (await base.state())["witch_table"] == {}
+        assert "毒桃宴已取消" in (card.embed.description or "")
+        assert card.view is None
+        alice_view = next(
+            entry["view"]
+            for entry in reversed(host_inter.outbox)
+            if isinstance(entry.get("view"), rules.WitchPoisonView)
+        )
+        assert all(child.disabled for child in alice_view.children)
+    finally:
+        gate.set()
+        if not join_task.done():
+            join_task.cancel()
 
 
 async def test_recovery_preserves_published_result_when_storage_still_playing():
@@ -1344,7 +1457,9 @@ TESTS = (
     test_failed_result_publication_is_retried_before_new_hosting,
     test_queued_result_retries_without_a_new_host,
     test_deleted_pending_result_is_reposted_and_unblocks_hosting,
-    test_unload_disables_published_rematch_button,
+    test_unload_keeps_published_rematch_button_working,
+    test_recovery_schedules_orphan_retry_after_card_fetch_failure,
+    test_cancelled_join_aborts_table_and_retires_pickers,
     test_recovery_preserves_published_result_when_storage_still_playing,
     test_recovery_keeps_record_when_card_fetch_fails,
     test_reload_recovery_cancels_witch_and_clears_config,

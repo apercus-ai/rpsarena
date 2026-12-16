@@ -6,6 +6,7 @@ Pure helpers plus the Discord views. The package constants are read through the
 from __future__ import annotations
 
 import random
+import re
 from typing import Any, Dict, List, Sequence
 
 import discord
@@ -211,20 +212,59 @@ class WitchPoisonView(discord.ui.View):
         return callback
 
 
+def again_players(message: Any) -> frozenset:
+    """Read the two guests from a result card embed so the persistent fallback
+    can check membership after the per-message view expired or the bot reloaded."""
+    if message is None:
+        return frozenset()
+    embeds = getattr(message, "embeds", None)
+    if not embeds:
+        embed = getattr(message, "embed", None)
+        embeds = [embed] if embed is not None else []
+    players = set()
+    for embed in embeds:
+        texts = [getattr(embed, "description", "") or ""]
+        for field in getattr(embed, "fields", None) or []:
+            texts.append(getattr(field, "value", "") or "")
+        for text in texts:
+            players.update(
+                int(match) for match in re.findall(r"<@!?(\d+)>", str(text))
+            )
+    return frozenset(players)
+
+
+_DEFAULT_TIMEOUT = object()
+
+
 class WitchAgainView(discord.ui.View):
     """The 再来一局 button on the result card. Only the two guests may press it;
-    pressing it opens a fresh invitation with the presser as host."""
+    pressing it opens a fresh invitation with the presser as host. The
+    per-message view carries the player set; the persistent no-player fallback
+    reads it from the result embed."""
 
-    def __init__(self, cog: Any, players: Sequence[int]) -> None:
-        super().__init__(timeout=float(rpsarena.REVENGE_TIMEOUT))
+    def __init__(
+        self,
+        cog: Any,
+        players: Sequence[int] = (),
+        *,
+        timeout: Any = _DEFAULT_TIMEOUT,
+    ) -> None:
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = float(rpsarena.REVENGE_TIMEOUT)
+        super().__init__(timeout=timeout)
         self.cog = cog
-        self.players = tuple(int(player_id) for player_id in players)
+        self.players = frozenset(int(player_id) for player_id in players)
         self.message = None
         self._busy = False
 
-    @discord.ui.button(label="再来一局", style=discord.ButtonStyle.green)
+    @discord.ui.button(
+        label="再来一局",
+        style=discord.ButtonStyle.green,
+        custom_id="rpsarena_witch_again",
+    )
     async def again(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if int(interaction.user.id) not in self.players:
+        players = self.players or again_players(interaction.message)
+        if int(interaction.user.id) not in players:
             await interaction.response.send_message(
                 "这一局不是你参加的。", ephemeral=True
             )
@@ -240,7 +280,7 @@ class WitchAgainView(discord.ui.View):
             opened = await self.cog._witch_open(interaction, command=True)
         finally:
             self._busy = False
-        if not opened:
+        if not opened or not self.players:
             return
         button.disabled = True
         self.stop()
@@ -250,17 +290,3 @@ class WitchAgainView(discord.ui.View):
                 await self.message.edit(view=self)
             except Exception:
                 pass
-
-    async def retire_on_unload(self) -> None:
-        for child in self.children:
-            child.disabled = True
-        self.stop()
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
-        self.cog._temp_views.discard(self)
-
-    async def on_timeout(self) -> None:
-        await self.retire_on_unload()
