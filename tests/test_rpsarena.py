@@ -7206,8 +7206,9 @@ async def test_revenge_decline_notifies_loser():
     await press(dialog, "拒绝", winner_click)
     assert cog._revenges == {}
     assert "对方拒绝了您的复仇申请" in loser_view.embed.description
-    # The rejection also reaches the loser as a direct ephemeral prompt.
-    assert any("对方拒绝了您的复仇申请" in text for text in texts(loser_click))
+    # The rejection also reaches the loser as a direct ephemeral prompt: popup
+    # line plus exactly one ephemeral copy, never two.
+    assert sum("对方拒绝了您的复仇申请" in text for text in texts(loser_click)) == 1
     assert loser_view.message.view is None
     # The direct prompt is transient: it self-deletes after REVENGE_NOTICE_TTL.
     prompt = loser_click.followup.sent_handles[-1]
@@ -7332,6 +7333,9 @@ async def test_revenge_expire_backs_off_after_accept_claims():
     accept_task = asyncio.create_task(press(dialog, "接受", winner_click))
     # The accept path claims the offer synchronously (status flips before its
     # first await), so a late expiry run must see the claim and stay a no-op.
+    # This pins the expiry guard, not the await-free claim itself: the claim's
+    # sync flip is a comment contract at _revenge_responded, and an inserted
+    # await there would not be caught here.
     while offer.get("status") != "accepted":
         await asyncio.sleep(0.005)
     rpsarena.REVENGE_TIMEOUT = 0.2
@@ -7364,11 +7368,40 @@ async def test_revenge_decline_reaches_loser_without_popup():
     winner_click = FakeInteraction(members[BOB])
     await press(dialog, "拒绝", winner_click)
     assert cog._revenges == {}
-    # The rejection still reaches the loser through a fresh followup.
-    assert any("对方拒绝了您的复仇申请" in text for text in texts(loser_click))
+    # The rejection still reaches the loser through a fresh followup — and the
+    # note's own fallback is skipped, so exactly one ephemeral copy arrives.
+    assert sum("对方拒绝了您的复仇申请" in text for text in texts(loser_click)) == 1
     assert (await state())["matches"] == {}
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
+
+
+async def test_revenge_decline_stale_popup_single_notice():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+
+    class StalePopup:
+        async def edit(self, **kw):
+            raise RuntimeError("message gone")
+
+    # The popup handle looks alive but every edit fails (message already gone):
+    # the loser must still get exactly one rejection prompt, and a transient one.
+    loser_view.message = StalePopup()
+    winner_click = FakeInteraction(members[BOB])
+    await press(dialog, "拒绝", winner_click)
+    assert cog._revenges == {}
+    assert sum("对方拒绝了您的复仇申请" in text for text in texts(loser_click)) == 1
+    prompt = loser_click.followup.sent_handles[-1]
+    await asyncio.sleep(0.5)
+    assert prompt.deleted is True
 
 
 async def test_result_view_timeout_greys():
@@ -8817,6 +8850,7 @@ TESTS = (
     test_revenge_double_press_sends_one_offer,
     test_revenge_expire_backs_off_after_accept_claims,
     test_revenge_decline_reaches_loser_without_popup,
+    test_revenge_decline_stale_popup_single_notice,
     test_result_view_timeout_greys,
     test_revenge_button_needs_loser_balance,
     test_revenge_offer_freezes_normal_play_until_resolved,

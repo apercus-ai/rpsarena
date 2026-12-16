@@ -375,11 +375,14 @@ class ResultView(discord.ui.View):
             button.label = "取消复仇"
             button.style = discord.ButtonStyle.danger
             # Re-attach the view: the pending note below stripped it from the
-            # message a moment ago.
+            # message a moment ago. A successful re-attach also re-arms the view
+            # timeout from flip time; if the edit fails the popup may grey out
+            # via on_timeout while the offer is still live — harmless, since the
+            # offer itself still expires on schedule.
             try:
                 await self.message.edit(view=self)
             except Exception:
-                pass
+                log.debug("rpsarena: could not re-attach the cancel button")
 
     async def on_timeout(self) -> None:
         self.cog._discard_view(self)
@@ -1191,8 +1194,13 @@ class RPSArena(commands.Cog):
         except Exception:
             log.debug("rpsarena: ephemeral cleanup skipped")
 
-    async def _revenge_note(self, guild: discord.Guild, offer: dict, text: str) -> None:
-        """Append a status line to the loser's result popup, falling back to a followup."""
+    async def _revenge_note(
+        self, guild: discord.Guild, offer: dict, text: str, *, popup_only: bool = False
+    ) -> None:
+        """Append a status line to the loser's result popup, falling back to a followup.
+        popup_only skips the fallback: the decline path sends its own single direct
+        prompt (with REVENGE_NOTICE_TTL), so a failed popup edit cannot make the
+        loser see the rejection twice."""
         embed = offer.get("loser_embed")
         handle = offer.get("loser_popup")
         if embed is not None:
@@ -1203,6 +1211,8 @@ class RPSArena(commands.Cog):
                 return
         except Exception:
             log.debug("rpsarena: could not edit the loser popup")
+        if popup_only:
+            return
         interaction = offer.get("loser_interaction")
         if interaction is not None:
             try:
@@ -4491,14 +4501,23 @@ class RPSArena(commands.Cog):
         if guild is None:
             return None
         key = view.key
-        if self._revenges.get(key) is not None:
-            # a double press raced the edit; the request is already out
-            return self._revenges[key].get("id")
+        offer = self._revenges.get(key)
+        if offer is not None:
+            # A double press raced the edit; the request is already out. Only the
+            # popup that sent the offer may adopt its id: with two matches ending
+            # in quick succession, another popup of the same loser must not flip
+            # into a cancel button bound to someone else's offer.
+            if offer.get("result_view") is view:
+                return offer.get("id")
+            return None
         cfg = self.config.guild(guild)
         error = ""
         async with self._lock(guild):
-            if self._revenges.get(key) is not None:
-                return self._revenges[key].get("id")
+            offer = self._revenges.get(key)
+            if offer is not None:
+                if offer.get("result_view") is view:
+                    return offer.get("id")
+                return None
             if self._unloaded:
                 error = "天梯正在重启，请稍后再试。"
             else:
@@ -4606,6 +4625,14 @@ class RPSArena(commands.Cog):
                 or offer.get("result_view") is not view
             ):
                 await self._reply(interaction, "该复仇申请已失效。")
+                # The popup was re-attached before the cancel raced and lost;
+                # strip the dead button so it cannot linger until the popup TTL.
+                # A losing race against accept/expire gets its own note a moment
+                # later, which strips the view again either way.
+                try:
+                    await interaction.edit_original_response(view=None)
+                except Exception:
+                    log.debug("rpsarena: could not strip the stale popup")
                 return
             offer["status"] = "cancelled"
             await self._retire_offer(key, offer)
@@ -4639,9 +4666,13 @@ class RPSArena(commands.Cog):
                 declined = offer
                 await self._retire_offer(key, offer)
             if declined is not None:
-                await self._revenge_note(guild, declined, "对方拒绝了您的复仇申请。")
-                # The result popup may already be TTL-deleted; make sure the
-                # rejection still reaches the loser as a direct prompt.
+                # Touch the popup only — the direct prompt below is the single
+                # ephemeral copy, so a failed popup edit cannot duplicate it.
+                await self._revenge_note(
+                    guild, declined, "对方拒绝了您的复仇申请。", popup_only=True
+                )
+                # The rejection always reaches the loser as a direct prompt,
+                # whether or not the result popup is still around.
                 loser_side = declined.get("loser_interaction")
                 if loser_side is not None:
                     try:
