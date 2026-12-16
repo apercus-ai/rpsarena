@@ -311,7 +311,8 @@ class AcceptView(discord.ui.View):
 
 
 class ResultView(discord.ui.View):
-    """The post-match popup. The loser's 复仇 button is live; everyone else's is grey."""
+    """The post-match popup. The loser's 复仇 button is live and flips into
+    取消复仇 while the offer pends; everyone else's is grey."""
 
     def __init__(
         self,
@@ -322,7 +323,6 @@ class ResultView(discord.ui.View):
         stake: int,
         viewer_id: int,
         can_revenge: bool,
-        loser_side: discord.Interaction,
         winner_side: discord.Interaction,
     ) -> None:
         super().__init__(timeout=REVENGE_TIMEOUT)
@@ -331,8 +331,10 @@ class ResultView(discord.ui.View):
         self.loser_id = loser_id
         self.winner_id = winner_id
         self.stake = stake
-        self.loser_side = loser_side
         self.winner_side = winner_side
+        # Set once a 复仇 press actually sent an offer; a second press on the
+        # then-flipped button takes that offer back.
+        self.offer_id = None
         self.message = None
         self.embed = None
         self.revenge.disabled = viewer_id != loser_id or not can_revenge
@@ -344,14 +346,36 @@ class ResultView(discord.ui.View):
 
     @discord.ui.button(label="复仇", style=discord.ButtonStyle.success, custom_id="rpsarena_revenge")
     async def revenge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.offer_id is not None:
+            # Second press: take the outstanding request back.
+            button.disabled = True
+            await interaction.response.edit_message(view=self)
+            try:
+                await self.cog._revenge_cancelled(interaction, self)
+            finally:
+                # This popup has served its purpose; drop it from the safety net.
+                self.cog._discard_view(self)
+            return
+        # First press: send the offer, then this very button turns into 取消复仇.
         button.disabled = True
         button.style = discord.ButtonStyle.gray
         await interaction.response.edit_message(view=self)
         try:
-            await self.cog._revenge_clicked(interaction, self)
+            self.offer_id = await self.cog._revenge_clicked(interaction, self)
         finally:
-            # This popup has served its purpose; drop it from the safety net.
-            self.cog._discard_view(self)
+            if self.offer_id is None:
+                # Nothing went out (or it failed mid-delivery); the popup is done.
+                self.cog._discard_view(self)
+        if self.offer_id is not None:
+            button.disabled = False
+            button.label = "取消复仇"
+            button.style = discord.ButtonStyle.danger
+            # Re-attach the view: the pending note below stripped it from the
+            # message a moment ago.
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
 
     async def on_timeout(self) -> None:
         self.cog._discard_view(self)
@@ -1032,6 +1056,8 @@ class RPSArena(commands.Cog):
         # A retired offer kills its dialog: a stale button must never answer a
         # newer offer that reused the key.
         await self._retire_dialog(offer.get("response_view"))
+        # The loser's 取消复仇 button dies with the offer as well.
+        self._discard_view(offer.get("result_view"))
 
     async def _forget_revenges(self, guild_id: int) -> None:
         for key in [key for key in self._revenges if key[0] == guild_id]:
@@ -1082,9 +1108,12 @@ class RPSArena(commands.Cog):
         except Exception:
             return 0
         # A TTL below the gameplay windows would delete live throw prompts and
-        # revenge dialogs; clamp instead of trusting the stored value.
+        # revenge dialogs; clamp instead of trusting the stored value. The ceiling
+        # matters too: a hand-edited value must not arm hours-long deletion tasks.
         if 0 < ttl < MIN_TTL:
             return MIN_TTL
+        if ttl > MAX_TTL:
+            return MAX_TTL
         return ttl
 
     def _schedule_delete(self, message, guild: discord.Guild, state_key=None) -> None:
@@ -1174,6 +1203,30 @@ class RPSArena(commands.Cog):
                 await interaction.followup.send(text, ephemeral=True)
             except Exception:
                 log.debug("rpsarena: could not reach the revenge loser")
+
+    async def _winner_note(self, offer: dict, text: str) -> None:
+        """Tell the winner something about the offer: append it to their confirm
+        dialog (buttons disabled) when that is still around, else a fresh followup."""
+        dialog = offer.get("response_view")
+        handle = dialog.message if dialog is not None else None
+        embed = offer.get("confirm_embed")
+        if dialog is not None:
+            for child in dialog.children:
+                child.disabled = True
+        if embed is not None:
+            embed.description = (embed.description or "") + f"\n{text}"
+        try:
+            if handle is not None:
+                await handle.edit(embed=embed, view=dialog)
+                return
+        except Exception:
+            log.debug("rpsarena: could not edit the revenge dialog")
+        interaction = offer.get("winner_interaction")
+        if interaction is not None:
+            try:
+                await interaction.followup.send(text, ephemeral=True)
+            except Exception:
+                log.debug("rpsarena: could not reach the revenge winner")
 
     def _panel_channel(self, guild: discord.Guild, data: dict):
         return guild.get_channel(int(data.get("channel_id") or 0))
@@ -1362,15 +1415,19 @@ class RPSArena(commands.Cog):
                     view = self._track_view(
                         NextChallengeView(self, _lobby_link(guild.id, data))
                     )
+                message = None
                 try:
                     message = await channel.fetch_message(record["message_id"])
                     await message.edit(embed=embed, view=view)
-                    # The closing edit is the invitation's last activity: TTL follows.
-                    self._schedule_delete(message, guild)
                 except discord.NotFound:
                     continue
                 except Exception:
                     log.exception("rpsarena: could not close invitation %s", record["message_id"])
+                if message is not None:
+                    # The closing edit is the invitation's last activity: TTL follows.
+                    # Armed even when the edit failed, so the public buttons cannot
+                    # stay live forever on a flaky close.
+                    self._schedule_delete(message, guild)
         except Exception:
             log.exception("rpsarena: could not close invitations in guild %s", guild.id)
 
@@ -1878,15 +1935,19 @@ class RPSArena(commands.Cog):
                 # The final public text, so recovery can rewrite a message left behind.
                 "text": final,
             }
-            matches = dict(data["matches"])
+            # Re-read the guild group right before the write: the lock does not
+            # cover unlocked writers (e.g. the 消息清除 command), and spreading the
+            # snapshot from above would silently revert what they saved mid-settle.
+            fresh = await cfg.all()
+            matches = dict(fresh["matches"])
             matches[token] = verdict
             # Verdict, text, prize and pool fee are one write, so the fee can never be added
             # twice and _reconcile can tell a prize that is still owed from one already paid.
             await cfg.set(
                 {
-                    **data,
+                    **fresh,
                     "matches": matches,
-                    "pool": int(data.get("pool") or 0) + fee,
+                    "pool": int(fresh.get("pool") or 0) + fee,
                 }
             )
             # Only the ladder keys are written: a whole-group write from these reads would
@@ -4351,6 +4412,10 @@ class RPSArena(commands.Cog):
         winner_side = p1_interaction if winner_id == p1 else p2_interaction
         for viewer_id in (winner_id, loser_id):
             side = p1_interaction if viewer_id == p1 else p2_interaction
+            # Every popup owns its embed copy: revenge notes mutate view.embed in
+            # place, and a shared instance would leak the loser's private notes
+            # into the winner's message on any later re-edit.
+            viewer_embed = embed.copy()
             view = ResultView(
                 self,
                 key,
@@ -4359,13 +4424,12 @@ class RPSArena(commands.Cog):
                 stake,
                 viewer_id,
                 can_revenge,
-                side,
                 winner_side,
             )
             self._revenge_views.add(view)
             try:
                 handle = await side.followup.send(
-                    embed=embed, view=view, ephemeral=True
+                    embed=viewer_embed, view=view, ephemeral=True
                 )
             except (discord.HTTPException, discord.InteractionResponded):
                 log.warning(
@@ -4376,12 +4440,15 @@ class RPSArena(commands.Cog):
                 self._revenge_views.discard(view)
                 continue
             view.message = handle
-            view.embed = embed
+            view.embed = viewer_embed
             await self._ttl_ephemeral(side, handle)
 
     async def _revenge_expire(self, guild: discord.Guild, key: Tuple[int, int]) -> None:
         try:
             await asyncio.sleep(REVENGE_TIMEOUT)
+            # Contract: this check-and-flip block must stay await-free. The accept
+            # path claims an offer synchronously under the guild lock; an await in
+            # here would let a late expiry race that claim.
             offer = self._revenges.get(key)
             if offer is None or offer.get("status") != "offered":
                 return
@@ -4393,6 +4460,7 @@ class RPSArena(commands.Cog):
                 self._revenges.pop(key, None)
             offer.pop("expire_task", None)
             await self._retire_dialog(offer.get("response_view"))
+            self._discard_view(offer.get("result_view"))
             await self._revenge_note(guild, offer, "对方未回应，复仇申请已过期。")
         except asyncio.CancelledError:
             raise
@@ -4401,20 +4469,24 @@ class RPSArena(commands.Cog):
 
     async def _revenge_clicked(
         self, interaction: discord.Interaction, view: ResultView
-    ) -> None:
+    ) -> Optional[str]:
         """The loser pressed 复仇. Register an in-memory offer (no money has moved yet)
-        and hand the winner a live accept/decline dialog."""
+        and hand the winner a live accept/decline dialog. Returns the offer id so the
+        pressed button can flip into 取消复仇 — or None when nothing went out, in
+        which case the popup is spent. A racing double press reuses the live offer's
+        id so the button still ends up in its cancel form."""
         guild = interaction.guild
         if guild is None:
-            return
+            return None
         key = view.key
         if self._revenges.get(key) is not None:
-            return  # a double press raced the edit; the request is already out
+            # a double press raced the edit; the request is already out
+            return self._revenges[key].get("id")
         cfg = self.config.guild(guild)
         error = ""
         async with self._lock(guild):
             if self._revenges.get(key) is not None:
-                return
+                return self._revenges[key].get("id")
             if self._unloaded:
                 error = "天梯正在重启，请稍后再试。"
             else:
@@ -4449,7 +4521,7 @@ class RPSArena(commands.Cog):
             if error:
                 handle = await interaction.followup.send(error, ephemeral=True)
                 await self._ttl_ephemeral(interaction, handle)
-                return
+                return None
             offer_id = secrets.token_hex(8)
             response_view = RevengeResponseView(self, key, offer_id, view.winner_id)
             offer = {
@@ -4464,6 +4536,9 @@ class RPSArena(commands.Cog):
                 "loser_interaction": interaction,
                 "winner_interaction": view.winner_side,
                 "response_view": response_view,
+                # The popup that sent this offer; its flipped button may take the
+                # request back while it pends.
+                "result_view": view,
             }
             self._revenges[key] = offer
             offer["expire_task"] = asyncio.create_task(self._revenge_expire(guild, key))
@@ -4478,6 +4553,7 @@ class RPSArena(commands.Cog):
             ),
             color=discord.Color.orange(),
         )
+        offer["confirm_embed"] = confirm
         try:
             handle = await offer["winner_interaction"].followup.send(
                 embed=confirm, view=response_view, ephemeral=True
@@ -4493,9 +4569,36 @@ class RPSArena(commands.Cog):
                     offer["status"] = "failed"
                     await self._retire_offer(key, offer)
             await self._revenge_note(guild, offer, "无法联系对方，复仇未送达。")
-            return
+            return None
         response_view.message = handle
         await self._ttl_ephemeral(offer["winner_interaction"], handle)
+        return offer_id
+
+    async def _revenge_cancelled(
+        self, interaction: discord.Interaction, view: ResultView
+    ) -> None:
+        """The loser pressed 取消复仇: tear the pending offer down and tell the
+        winner their request was withdrawn."""
+        guild = interaction.guild
+        if guild is None:
+            return
+        key = view.key
+        async with self._lock(guild):
+            offer = self._revenges.get(key)
+            # Only the offer this popup sent may be cancelled here, and only
+            # while it still awaits a response: a concurrent accept wins the race.
+            if (
+                offer is None
+                or offer.get("id") != view.offer_id
+                or offer.get("status") != "offered"
+                or offer.get("result_view") is not view
+            ):
+                await self._reply(interaction, "该复仇申请已失效。")
+                return
+            offer["status"] = "cancelled"
+            await self._retire_offer(key, offer)
+        await self._revenge_note(guild, offer, "已取消复仇申请。")
+        await self._winner_note(offer, "败方已取消复仇申请。")
 
     async def _revenge_responded(
         self,
@@ -4510,6 +4613,10 @@ class RPSArena(commands.Cog):
         if not accept:
             declined = None
             offer = self._revenges.get(key)
+            # Contract: the check-and-flip part (get → id/status checks → status
+            # set) must stay await-free. The accept path claims an offer
+            # synchronously under the guild lock; an await before the flip would
+            # let decline race that claim. Teardown awaits come after it.
             if (
                 offer is not None
                 and offer.get("status") == "offered"
@@ -4521,6 +4628,18 @@ class RPSArena(commands.Cog):
                 await self._retire_offer(key, offer)
             if declined is not None:
                 await self._revenge_note(guild, declined, "对方拒绝了您的复仇申请。")
+                # The result popup may already be TTL-deleted; make sure the
+                # rejection still reaches the loser as a direct prompt.
+                loser_side = declined.get("loser_interaction")
+                if loser_side is not None:
+                    try:
+                        handle = await loser_side.followup.send(
+                            "对方拒绝了您的复仇申请。", ephemeral=True
+                        )
+                    except Exception:
+                        log.debug("rpsarena: could not reach the revenge loser")
+                    else:
+                        await self._ttl_ephemeral(loser_side, handle)
             else:
                 await self._reply(interaction, "该复仇申请已失效。")
             return
