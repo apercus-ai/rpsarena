@@ -134,6 +134,43 @@ async def wait_round(token, number, timeout=5.0):
     return await wait_until(check, timeout, f"round {number}")
 
 
+def round_cards():
+    return sorted(
+        (
+            message
+            for message in channel.messages.values()
+            if message.embed
+            and str(message.embed.title or "").startswith("断桥 · 第")
+        ),
+        key=lambda message: message.id,
+    )
+
+
+def last_round_text():
+    cards = round_cards()
+    assert cards, "no bridge round card"
+    return cards[-1].embed.description or ""
+
+
+def final_cards():
+    return sorted(
+        (
+            message
+            for message in channel.messages.values()
+            if message.embed and message.embed.title == "断桥 · 结算"
+        ),
+        key=lambda message: message.id,
+    )
+
+
+async def wait_final_card(timeout=6.0):
+    def latest():
+        cards = final_cards()
+        return cards[-1] if cards else None
+
+    return await wait_until(latest, timeout, "final bridge panel")
+
+
 async def wait_pick_view(inter, player_id, round_no, timeout=5.0):
     from rpsarena.bridge import BridgePickView
 
@@ -693,7 +730,7 @@ async def test_early_reveal_collapse_and_solo_scoring():
     await pick(handles[CAROL], CAROL, 1, 2)
     next_round = await wait_round(token, 2, timeout=3)
     assert next_round.number == 2
-    description = cog._bridge_messages[token].embed.description
+    description = last_round_text()
     assert "同桥，全部坍塌" in description
     assert f"<@{CAROL}> 独得 {values[1]} 分" in description
     assert f"<@{ALICE}> 0" in description
@@ -711,7 +748,7 @@ async def test_timeout_missing_player_scores_zero():
     await pick(handles[ALICE], ALICE, 1, 1)
     await pick(handles[BOB], BOB, 1, 2)
     await wait_round(token, 2, timeout=4)
-    description = cog._bridge_messages[token].embed.description
+    description = last_round_text()
     assert f"未选：<@{CAROL}>" in description
     assert f"<@{CAROL}> 0" in description
     record = (await tables())[token]
@@ -737,7 +774,7 @@ async def test_pick_delivery_failure_times_out_without_public_leak():
     await pick(handles[ALICE], ALICE, 1, 1)
     await pick(handles[BOB], BOB, 1, 2)
     await wait_round(token, 2, timeout=4)  # the 1 second deadline still resolves
-    description = card.embed.description
+    description = last_round_text()
     assert f"未选：<@{CAROL}>" in description
     assert f"<@{CAROL}> 0" in description
     record = (await tables())[token]
@@ -771,7 +808,7 @@ async def test_pick_edit_failure_still_counts_without_public_leak():
     await pick(handles[BOB], BOB, 1, 2)
     await pick(handles[CAROL], CAROL, 1, 3)
     await wait_round(token, 2, timeout=3)
-    description = card.embed.description
+    description = last_round_text()
     values = round_.values
     assert f"<@{ALICE}> 独得 {values[0]} 分" in description
     assert f"<@{BOB}> 独得 {values[1]} 分" in description
@@ -782,11 +819,133 @@ async def test_pick_edit_failure_still_counts_without_public_leak():
     await stop_play(token)
 
 
+async def test_rematch_button_opens_a_new_table_for_an_old_player():
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    final = final_cards()[-1]
+    assert isinstance(final.view, rules.BridgeRematchView)
+    assert [getattr(item, "label", None) for item in final.view.children] == ["再来一局"]
+
+    outsider = interaction(DAVE)
+    await base.press(final.view, "再来一局", outsider)
+    assert any("只有这一桌的玩家" in text for text in base.texts(outsider))
+    assert await tables() == {}
+
+    before = await base.balance(ALICE)
+    rematch = interaction(ALICE)
+    await base.press(final.view, "再来一局", rematch)
+    records = await tables()
+    assert len(records) == 1
+    new_token, record = next(iter(records.items()))
+    assert record["state"] == "waiting"
+    assert record["players"] == [ALICE]
+    assert await base.balance(ALICE) == before - 20
+    assert any("断桥桌已创建" in text for text in base.texts(rematch))
+    await cog._bridge_cancel(interaction(ALICE), new_token)
+    assert await tables() == {}
+
+
+async def test_rematch_persistent_fallback_uses_panel_players():
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    final = final_cards()[-1]
+    assert any(
+        field.name == "原桌玩家" and f"<@{ALICE}>" in field.value
+        for field in final.embed.fields
+    )
+    final.view.stop()  # the per-message view timed out or was unloaded
+
+    fallback = cog._rematch
+    assert fallback.players == frozenset()
+    assert fallback.is_persistent()
+    assert fallback in base.bot.persistent_views
+    panel_button = next(
+        item for item in final.view.children if getattr(item, "label", None) == "再来一局"
+    )
+    fallback_button = next(
+        item for item in fallback.children if getattr(item, "label", None) == "再来一局"
+    )
+    assert (
+        panel_button.custom_id
+        == fallback_button.custom_id
+        == "rpsarena_bridge_rematch"
+    )
+
+    outsider = interaction(DAVE)
+    outsider.message = final
+    await base.press(fallback, "再来一局", outsider)
+    assert any("只有这一桌的玩家" in text for text in base.texts(outsider))
+    assert await tables() == {}
+
+    before = await base.balance(ALICE)
+    rematch = interaction(ALICE)
+    rematch.message = final
+    await base.press(fallback, "再来一局", rematch)
+    records = await tables()
+    assert len(records) == 1
+    new_token, record = next(iter(records.items()))
+    assert record["state"] == "waiting"
+    assert record["players"] == [ALICE]
+    assert await base.balance(ALICE) == before - 20
+    await cog._bridge_cancel(interaction(ALICE), new_token)
+    assert await tables() == {}
+
+
+async def test_rematch_refusals():
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    final = final_cards()[-1].view
+    assert isinstance(final, rules.BridgeRematchView)
+
+    # Insufficient balance after the settlement.
+    await base.bank.set_balance(members[ALICE], 10)
+    inter = interaction(ALICE)
+    await base.press(final, "再来一局", inter)
+    assert any("余额不足" in text for text in base.texts(inter))
+    assert await tables() == {}
+    assert await base.balance(ALICE) == 10
+
+    # An existing table blocks a second one.
+    await base.bank.set_balance(members[ALICE], 1000)
+    await open_table(ALICE)
+    host_inter = interaction(ALICE)
+    await base.press(final, "再来一局", host_inter)
+    assert any("已有断桥桌" in text for text in base.texts(host_inter))
+    assert await base.balance(ALICE) == 980
+    token, _record = await single_table()
+    await cog._bridge_cancel(interaction(ALICE), token)
+    assert await tables() == {}
+    assert await base.balance(ALICE) == 1000
+
+    # Season settlement in progress refuses a new table.
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    season_inter = interaction(ALICE)
+    await base.press(final, "再来一局", season_inter)
+    assert any("赛季结算中" in text for text in base.texts(season_inter))
+    assert await tables() == {}
+    assert await base.balance(ALICE) == 1000
+
+
+async def test_rematch_refused_after_panel_closed():
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    final = final_cards()[-1].view
+    cfg = cog.config.guild(guild)
+    await cfg.channel_id.set(0)
+    await cfg.message_id.set(0)
+    before = await base.balance(ALICE)
+    inter = interaction(ALICE)
+    await base.press(final, "再来一局", inter)
+    assert any("天梯尚未开启" in text for text in base.texts(inter))
+    assert await tables() == {}
+    assert await base.balance(ALICE) == before
+
+
 async def test_three_round_game_settles_and_pays():
     await reset()
     token, handles = await layout(3)
     await cog._bridge_start(handles[ALICE], token)
-    card = cog._bridge_messages[token]
+    start_card = cog._bridge_messages[token]
     scores = {ALICE: 0, BOB: 0, CAROL: 0}
     for round_no in (1, 2, 3):
         round_ = await wait_round(token, round_no, timeout=5)
@@ -798,12 +957,19 @@ async def test_three_round_game_settles_and_pays():
         scores[BOB] += int(values[1])
         scores[CAROL] += int(values[2])
 
-    async def final_card():
-        return "断桥结束" in (card.embed.description or "")
+    # The paid table stays stored until the settlement panel is attempted, then
+    # is dropped.
+    final = await wait_final_card()
 
-    # The table is popped just before the final card edit; wait for both.
-    await wait_until(final_card, 6, "final bridge card")
+    async def table_gone():
+        return not await tables()
+
+    await wait_until(table_gone, 4.0, "table dropped after final panel")
     assert await tables() == {}
+    assert len(round_cards()) == 3
+    assert "断桥已结束" in (start_card.embed.description or "")
+    assert "断桥结束" in final.embed.description
+    assert [getattr(item, "label", None) for item in final.view.children] == ["再来一局"]
     score_list = [scores[ALICE], scores[BOB], scores[CAROL]]
     entries, fee, leftover = rules.payout_entries(
         [ALICE, BOB, CAROL], score_list, 60, [980] * 3
@@ -815,7 +981,6 @@ async def test_three_round_game_settles_and_pays():
         assert await base.balance(member_id) == 980 + amounts[member_id]
     assert (await base.state())["pool"] == fee + leftover
     assert (await base.state())["payouts"] == []
-    assert "断桥结束" in card.embed.description, card.embed.description
 
 
 # ---------------------------------------------------------------------------
@@ -949,11 +1114,38 @@ async def test_payout_cap_note_is_written_to_the_card():
 
     await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
 
-    assert "余额达到上限" in card.embed.description
-    assert "32 credits 已退回奖池" in card.embed.description
+    final = final_cards()[-1]
+    assert "余额达到上限" in final.embed.description
+    assert "32 credits 已退回奖池" in final.embed.description
+    assert "断桥已结束" in (card.embed.description or "")
     assert await base.balance(ALICE) == 980
     assert await base.balance(BOB) == 1001
     assert (await base.state())["pool"] == 39
+
+
+async def test_final_panel_send_failure_falls_back_to_card_text():
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    card = base.FakeMessage(base.MESSAGE_ID + 21)
+    cog._bridge_messages[token] = card
+    real_send = channel.send
+
+    async def fail_send(*args, **kwargs):
+        raise RuntimeError("send down")
+
+    channel.send = fail_send
+    try:
+        await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    finally:
+        channel.send = real_send
+    assert final_cards() == []
+    assert await tables() == {}
+    assert await base.balance(ALICE) == 1012
+    assert "断桥结束" in (card.embed.description or "")
+    assert "断桥已结束，结算见下方" not in (card.embed.description or "")
+    assert not any(
+        isinstance(view, rules.BridgeRematchView) and not view.is_finished()
+        for view in cog._temp_views
+    )
 
 
 async def test_five_player_split_games_increment_and_elo():
@@ -1146,6 +1338,10 @@ async def test_recovery_finishes_verdict_and_never_doubles():
     assert data["pool"] == 7
     assert await base.balance(ALICE) == 1012
     assert await base.balance(BOB) == 1001
+    final = final_cards()[-1]
+    assert isinstance(final.view, rules.BridgeRematchView)
+    assert final.view.players == frozenset({ALICE, BOB, CAROL})
+    assert "断桥结束" in (final.embed.description or "")
     for member_id, rating in ((ALICE, 12), (BOB, 0), (CAROL, 0)):
         assert await base.member_conf(member_id).rating() == rating
         assert await base.member_conf(member_id).games() == 1
@@ -1156,6 +1352,41 @@ async def test_recovery_finishes_verdict_and_never_doubles():
     assert await base.balance(ALICE) == 1012
     assert await base.balance(BOB) == 1001
     assert (await base.state())["pool"] == 7
+    assert len(final_cards()) == 1
+
+
+async def test_recovery_delivers_a_paid_table_whose_delivery_was_lost():
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    verdict = {
+        "players": [ALICE, BOB, CAROL],
+        "season": 0,
+        "ratings": {
+            str(ALICE): {"rating": 12, "games": 1},
+            str(BOB): {"rating": 0, "games": 1},
+            str(CAROL): {"rating": 0, "games": 1},
+        },
+        "payouts": [
+            {"id": ALICE, "rank": 1, "amount": 32, "before": 980, "code": ""},
+            {"id": BOB, "rank": 2, "amount": 21, "before": 980, "code": ""},
+        ],
+        "fee": 6,
+        "leftover": 1,
+        "text": "断桥结束。",
+    }
+    await update_table(
+        token, state="settled", verdict=verdict, text="断桥结束。", committed=True
+    )
+    cfg = cog.config.guild(guild)
+    await cfg.pool.set(7)
+    await base.bank.set_balance(members[ALICE], 1012)
+    await base.bank.set_balance(members[BOB], 1001)
+    await cog._bridge_recover_guild(guild)
+    assert await tables() == {}
+    assert len(final_cards()) == 1
+    assert isinstance(final_cards()[0].view, rules.BridgeRematchView)
+    assert await base.balance(ALICE) == 1012
+    assert await base.balance(BOB) == 1001
+    assert (await base.state())["payouts"] == []
 
 
 async def test_settled_payout_retry_pays_current_ledger_once():
@@ -1446,6 +1677,41 @@ async def test_close_refuses_while_payout_fails_then_retries():
     await cog._bridge_recover_guild(guild)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1012
+    assert isinstance(final_cards()[-1].view, rules.BridgeRematchView)
+
+
+async def test_close_finishes_a_settled_table_with_final_panel():
+    await reset()
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    card = base.FakeMessage(base.MESSAGE_ID + 22)
+    cog._bridge_messages[token] = card
+    verdict = {
+        "players": [ALICE, BOB, CAROL],
+        "season": 0,
+        "ratings": {
+            str(ALICE): {"rating": 12, "games": 1},
+            str(BOB): {"rating": 0, "games": 1},
+            str(CAROL): {"rating": 0, "games": 1},
+        },
+        "payouts": [{"id": ALICE, "rank": 1, "amount": 32, "before": 980, "code": ""}],
+        "fee": 6,
+        "leftover": 1,
+        "text": "断桥结束。",
+    }
+    await update_table(
+        token, state="settled", verdict=verdict, text="断桥结束。", committed=False
+    )
+    ctx = base.FakeCtx(guild, channel, members[ALICE])
+    await cog._close(ctx)
+    assert await tables() == {}
+    data = await base.state()
+    assert data["channel_id"] == 0
+    assert data["message_id"] == 0
+    assert await base.balance(ALICE) == 1012
+    final = final_cards()[-1]
+    assert isinstance(final.view, rules.BridgeRematchView)
+    assert final.view.players == frozenset({ALICE, BOB, CAROL})
+    assert "断桥已结束，结算见下方" in (card.embed.description or "")
 
 
 async def test_season_tick_leaves_live_bridge_and_blocks_settlement():
@@ -1504,6 +1770,9 @@ async def test_season_tick_finishes_a_settled_table():
     assert await tables() == {}
     assert await base.balance(ALICE) == 1012
     assert (await base.state())["payouts"] == []
+    final = final_cards()[-1]
+    assert isinstance(final.view, rules.BridgeRematchView)
+    assert final.view.players == frozenset({ALICE, BOB, CAROL})
 
 
 async def test_season_tick_retries_a_cancelled_refund_and_settles():
@@ -1752,53 +2021,101 @@ async def test_bridge_menu_dispatches_start():
 
 async def test_bridge_slash_commands_defer_and_act():
     await reset()
-    group = base.bot.get_command("断桥")
-    assert group is not None
-    open_cmd = group.get_command("开桌")
-    params = {param.name: param for param in open_cmd.app_command.parameters}
-    assert params["等待"].min_value == rpsarena.BRIDGE_WAIT_MIN
-    assert params["等待"].max_value == rpsarena.BRIDGE_WAIT_MAX
-    assert params["等待"].default == rpsarena.BRIDGE_WAIT_DEFAULT
 
-    # The default wait is two minutes and the command defers before acting.
-    ctx, inter = base.slash_ctx(ALICE)
-    await open_cmd.callback(cog, ctx)
+    async def bridge_page(member_id):
+        _, view = await base.open_hub(member_id)
+        _, games = await base.press_hub(view, "游戏", member_id)
+        _, bridge = await base.press_hub(games, "断桥", member_id)
+        return bridge
+
+    # The default wait is two minutes and the modal submission defers before acting.
+    alice_bridge = await bridge_page(ALICE)
+    inter, _ = await base.press_hub(alice_bridge, "开桌", ALICE)
+    modal = next(
+        entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
+    )
+    assert isinstance(modal, rpsarena.BridgeOpenModal)
+    assert modal.wait_minutes.value == ""
+    submit = base.FakeInteraction(members[ALICE])
+    submit.message = None
+    await modal.on_submit(submit)
     token, record = await single_table()
     assert int(record["expires_at"] - record["created_at"]) == 120
-    defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+    defers = [entry for entry in submit.outbox if entry["via"] == "response_defer"]
     assert len(defers) == 1 and defers[0]["ephemeral"] is True
-    assert any("断桥桌已创建" in text for text in base.texts(inter))
-    ctx, inter = base.slash_ctx(ALICE)
-    await group.get_command("取消").callback(cog, ctx)
+    assert any("断桥桌已创建" in text for text in base.texts(submit))
+    inter, _ = await base.press_hub(alice_bridge, "取消", ALICE)
     assert await tables() == {}
     assert await base.balance(ALICE) == 1000
 
     # An explicit wait is used, and join/leave/start go through the lock.
-    ctx, inter = base.slash_ctx(ALICE)
-    await open_cmd.callback(cog, ctx, 3)
+    inter, _ = await base.press_hub(alice_bridge, "开桌", ALICE)
+    modal = next(
+        entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
+    )
+    modal.wait_minutes._value = "3"
+    submit = base.FakeInteraction(members[ALICE])
+    submit.message = None
+    await modal.on_submit(submit)
     token, record = await single_table()
     assert int(record["expires_at"] - record["created_at"]) == 180
     assert await base.balance(ALICE) == 980
 
-    ctx, inter = base.slash_ctx(BOB)
-    await group.get_command("加入").callback(cog, ctx)
+    bob_bridge = await bridge_page(BOB)
+    inter, _ = await base.press_hub(bob_bridge, "加入", BOB)
     assert (await tables())[token]["players"] == [ALICE, BOB]
     assert await base.balance(BOB) == 980
-    ctx, inter = base.slash_ctx(BOB)
-    await group.get_command("离桌").callback(cog, ctx)
+    inter, _ = await base.press_hub(bob_bridge, "离桌", BOB)
     assert (await tables())[token]["players"] == [ALICE]
     assert await base.balance(BOB) == 1000
 
-    ctx, inter = base.slash_ctx(CAROL)
-    await group.get_command("加入").callback(cog, ctx)
-    ctx, inter = base.slash_ctx(DAVE)
-    await group.get_command("加入").callback(cog, ctx)
-    ctx, inter = base.slash_ctx(ALICE)
-    await group.get_command("开始").callback(cog, ctx)
+    carol_bridge = await bridge_page(CAROL)
+    await base.press_hub(carol_bridge, "加入", CAROL)
+    dave_bridge = await bridge_page(DAVE)
+    await base.press_hub(dave_bridge, "加入", DAVE)
+    inter, _ = await base.press_hub(alice_bridge, "开始", ALICE)
     assert (await tables())[token]["state"] == "playing"
     assert any("断桥对局开始" in text for text in base.texts(inter))
     await stop_play(token)
     await cog._bridge_recover_guild(guild)
+
+
+async def test_bridge_modal_validates_input_and_rejects_stale_panel():
+    await reset()
+
+    async def bridge_page(member_id):
+        _, view = await base.open_hub(member_id)
+        _, games = await base.press_hub(view, "游戏", member_id)
+        _, bridge = await base.press_hub(games, "断桥", member_id)
+        return bridge
+
+    alice_bridge = await bridge_page(ALICE)
+    inter, _ = await base.press_hub(alice_bridge, "开桌", ALICE)
+    modal = next(
+        entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
+    )
+    for raw in ("6", "0", "x"):
+        modal.wait_minutes._value = raw
+        submit = base.FakeInteraction(members[ALICE])
+        submit.message = None
+        await modal.on_submit(submit)
+        assert submit.outbox[0]["via"] == "response", raw
+        assert any(
+            "等待时间必须是 1 到 5 分钟" in text for text in base.texts(submit)
+        ), raw
+        assert await tables() == {}
+        assert await base.balance(ALICE) == 1000
+
+    # A modal opened before a close/reopen is stale on submission.
+    await cog._close(base.FakeCtx(guild, channel, members[ALICE]))
+    await cog._open(base.FakeCtx(guild, channel))
+    modal.wait_minutes._value = "3"
+    stale = base.FakeInteraction(members[ALICE])
+    stale.message = None
+    await modal.on_submit(stale)
+    assert any("已失效" in text for text in base.texts(stale))
+    assert await tables() == {}
+    assert await base.balance(ALICE) == 1000
 
 
 # ---------------------------------------------------------------------------
@@ -1830,6 +2147,10 @@ TESTS = (
     test_timeout_missing_player_scores_zero,
     test_pick_delivery_failure_times_out_without_public_leak,
     test_pick_edit_failure_still_counts_without_public_leak,
+    test_rematch_button_opens_a_new_table_for_an_old_player,
+    test_rematch_persistent_fallback_uses_panel_players,
+    test_rematch_refusals,
+    test_rematch_refused_after_panel_closed,
     test_three_round_game_settles_and_pays,
     test_payout_splits_for_three_four_five_eight,
     test_ties_merge_shares_including_zero_score_groups,
@@ -1837,12 +2158,14 @@ TESTS = (
     test_settlement_replays_absolute_elo_over_existing_rps_stats,
     test_first_bridge_of_season_resets_old_wins_and_losses,
     test_payout_cap_note_is_written_to_the_card,
+    test_final_panel_send_failure_falls_back_to_card_text,
     test_five_player_split_games_increment_and_elo,
     test_elo_k_factor_ties_and_floor,
     test_all_zero_refunds_without_fee_rating_or_games,
     test_uncharged_seat_aborts_start_and_settlement,
     test_recovery_refunds_waiting_playing_and_cancelled,
     test_recovery_finishes_verdict_and_never_doubles,
+    test_recovery_delivers_a_paid_table_whose_delivery_was_lost,
     test_settled_payout_retry_pays_current_ledger_once,
     test_join_uncertain_charge_cancels_until_confirmed,
     test_tick_recovery_clears_pending_charge_text,
@@ -1852,6 +2175,7 @@ TESTS = (
     test_season_open_and_close_gates_include_bridge,
     test_close_refunds_a_cancelled_table,
     test_close_refuses_while_payout_fails_then_retries,
+    test_close_finishes_a_settled_table_with_final_panel,
     test_season_tick_leaves_live_bridge_and_blocks_settlement,
     test_season_tick_finishes_a_settled_table,
     test_season_tick_retries_a_cancelled_refund_and_settles,
@@ -1863,6 +2187,7 @@ TESTS = (
     test_bridge_menu_dispatches_open_join_leave_and_cancel,
     test_bridge_menu_dispatches_start,
     test_bridge_slash_commands_defer_and_act,
+    test_bridge_modal_validates_input_and_rejects_stale_panel,
 )
 
 

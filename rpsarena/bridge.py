@@ -7,7 +7,8 @@ module at call time, so a test may patch them and the rules follow.
 from __future__ import annotations
 
 import random
-from typing import Any, Dict, List, Sequence, Tuple
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import discord
 
@@ -199,6 +200,61 @@ class BridgeTableView(discord.ui.View):
     @discord.ui.button(label="取消", style=discord.ButtonStyle.red)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self._act(interaction, self.cog._bridge_cancel)
+
+
+def _rematch_players(message: Any) -> frozenset:
+    """Read the original table players from the settlement panel embed so the
+    persistent fallback can check membership after the per-message view stopped,
+    a cog reload, or a bot restart."""
+    if message is None:
+        return frozenset()
+    embeds = getattr(message, "embeds", None)
+    if not embeds:
+        embed = getattr(message, "embed", None)
+        embeds = [embed] if embed is not None else []
+    for embed in embeds:
+        for field in getattr(embed, "fields", None) or []:
+            if getattr(field, "name", None) != "原桌玩家":
+                continue
+            return frozenset(
+                int(match)
+                for match in re.findall(r"<@!?(\d+)>", str(getattr(field, "value", "") or ""))
+            )
+    return frozenset()
+
+
+class BridgeRematchView(discord.ui.View):
+    """The 再来一局 button on the final settlement panel. It opens a fresh
+    waiting table for the presser; the rest of the old table can join from the
+    new table card, so nobody is charged without pressing. A short-lived
+    per-message view carries the player set; the persistent no-player fallback
+    reads it from the panel embed."""
+
+    def __init__(
+        self,
+        cog: Any,
+        players: Sequence[int] = (),
+        *,
+        timeout: Optional[float] = 300,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.cog = cog
+        self.players = frozenset(int(player_id) for player_id in players)
+
+    @discord.ui.button(
+        label="再来一局",
+        style=discord.ButtonStyle.green,
+        custom_id="rpsarena_bridge_rematch",
+    )
+    async def rematch(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        players = self.players or _rematch_players(interaction.message)
+        if int(interaction.user.id) not in players:
+            await interaction.response.send_message(
+                "只有这一桌的玩家可以再来一局。", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self.cog._bridge_rematch(interaction)
 
 
 class BridgePickSelect(discord.ui.Select):
