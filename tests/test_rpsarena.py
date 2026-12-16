@@ -356,6 +356,30 @@ async def choose(inter, label, view=None):
     return menu
 
 
+async def open_hub(member_id):
+    """Run /黑暗决斗 and return the interaction plus the ephemeral hub view."""
+    ctx, inter = slash_ctx(member_id)
+    await bot.get_command("黑暗决斗").callback(cog, ctx)
+    view = next(
+        entry["view"]
+        for entry in inter.outbox
+        if entry.get("via") == "response" and entry.get("view") is not None
+    )
+    return inter, view
+
+
+async def press_hub(view, label, member_id):
+    """Press a hub button as member_id; returns the interaction and the edited view."""
+    inter = FakeInteraction(members[member_id])
+    inter.message = None
+    await press(view, label, inter)
+    edited = next(
+        (entry for entry in reversed(inter.outbox) if entry.get("via") == "response_edit"),
+        None,
+    )
+    return inter, (edited or {}).get("view")
+
+
 def texts(interaction):
     return [entry.get("content") or "" for entry in interaction.outbox]
 
@@ -714,17 +738,14 @@ async def wait_matches_empty(timeout=5.0):
 async def test_load_and_admin_checks():
     assert "rpsarena" in bot.extensions
     assert bot.get_cog("RPSArena") is cog
-    member_group = bot.get_command("猜拳天梯")
+    member_cmd = bot.get_command("黑暗决斗")
     admin_group = bot.get_command("rpsarena")
-    bridge_group = bot.get_command("断桥")
-    assert isinstance(member_group, commands.HybridGroup)
     assert isinstance(admin_group, commands.HybridGroup)
-    assert isinstance(bridge_group, commands.HybridGroup)
-    assert member_group is not None and admin_group is not None
-    for name in ("排行榜", "我的战绩", "每日领取", "挑战", "应战", "取消挑战"):
-        assert member_group.get_command(name) is not None
-    for name in ("开桌", "加入", "离桌", "开始", "取消"):
-        assert bridge_group.get_command(name) is not None
+    assert member_cmd is not None and admin_group is not None
+    assert member_cmd.name == "黑暗决斗"
+    assert member_cmd.app_command.guild_only is True
+    assert bot.get_command("猜拳天梯") is None
+    assert bot.get_command("断桥") is None
     admin_cmds = [
         admin_group.get_command(name)
         for name in ("开启", "关闭", "结算赛季", "兑换码")
@@ -5905,49 +5926,26 @@ def pipeline_ctx(member, command, text):
 
 
 async def test_command_registration_and_options():
-    member_group = bot.get_command("猜拳天梯")
+    member_cmd = bot.get_command("黑暗决斗")
     admin_group = bot.get_command("rpsarena")
-    bridge_group = bot.get_command("断桥")
-    assert isinstance(member_group, commands.HybridGroup)
     assert isinstance(admin_group, commands.HybridGroup)
-    assert isinstance(bridge_group, commands.HybridGroup)
-    assert member_group.name == "猜拳天梯"
+    assert member_cmd is not None
+    assert member_cmd.name == "黑暗决斗"
     assert admin_group.name == "猜拳天梯管理"
-    assert bridge_group.name == "断桥"
-    assert member_group.app_command.guild_only is True
+    assert member_cmd.app_command.guild_only is True
     assert admin_group.app_command.guild_only is True
-    assert bridge_group.app_command.guild_only is True
     assert admin_group.app_command.default_permissions.manage_guild is True
-    for name in ("排行榜", "我的战绩", "每日领取", "挑战", "应战", "取消挑战"):
-        cmd = member_group.get_command(name)
-        assert cmd is not None, name
-        assert cmd.app_command.name == name
-        assert cmd.app_command.description != "…"
-    for name in ("开桌", "加入", "离桌", "开始", "取消"):
-        cmd = bridge_group.get_command(name)
-        assert cmd is not None, name
-        assert cmd.app_command.name == name
-        assert cmd.app_command.description != "…"
+    assert bot.get_command("猜拳天梯") is None
+    assert bot.get_command("断桥") is None
     for name in ("开启", "关闭", "结算赛季", "兑换码"):
         cmd = admin_group.get_command(name)
         assert cmd is not None, name
         assert cmd.app_command.name == name
         assert cmd.app_command.description.endswith("（管理员）。")
         assert cmd.requires.privilege_level is commands.PrivilegeLevel.ADMIN
-    for cmd in [member_group, admin_group, bridge_group] + list(
-        member_group.commands
-    ) + list(admin_group.commands) + list(bridge_group.commands):
+    for cmd in [member_cmd, admin_group] + list(admin_group.commands):
         assert not any("A" <= char <= "Z" for char in cmd.name), cmd.name
-    bridge_params = {
-        param.name: param
-        for param in bridge_group.get_command("开桌").app_command.parameters
-    }
-    assert bridge_params["等待"].display_name == "等待"
-    assert bridge_params["等待"].description == "等待加入的分钟数（1 到 5）"
-    assert bridge_params["等待"].required is False
-    assert bridge_params["等待"].default == 2
-    assert bridge_params["等待"].min_value == 1
-    assert bridge_params["等待"].max_value == 5
+    assert member_cmd.app_command.description != "…"
     code_cmd = admin_group.get_command("兑换码")
     params = {param.name: param for param in code_cmd.app_command.parameters}
     assert params["rank"].display_name == "名次"
@@ -5963,20 +5961,14 @@ async def test_command_registration_and_options():
 async def test_group_alone_prefix_hint():
     await reset()
     ctx = prefix_ctx(ALICE)
-    await bot.get_command("猜拳天梯").callback(cog, ctx)
+    await bot.get_command("黑暗决斗").callback(cog, ctx)
     assert len(ctx.sent) == 1
-    assert "排行榜" in ctx.sent[0].content
-    assert "取消挑战" in ctx.sent[0].content
+    assert "/黑暗决斗" in ctx.sent[0].content
     ctx = prefix_ctx(ALICE)
     await bot.get_command("rpsarena").callback(cog, ctx)
     assert len(ctx.sent) == 1
     assert "开启" in ctx.sent[0].content
     assert "兑换码" in ctx.sent[0].content
-    ctx = prefix_ctx(ALICE)
-    await bot.get_command("断桥").callback(cog, ctx)
-    assert len(ctx.sent) == 1
-    assert "开桌" in ctx.sent[0].content
-    assert "取消" in ctx.sent[0].content
 
 
 async def test_slash_leaderboard_and_claim():
@@ -5988,32 +5980,48 @@ async def test_slash_leaderboard_and_claim():
     )
     await asyncio.wait_for(task, 5)
 
-    group = bot.get_command("猜拳天梯")
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("排行榜").callback(cog, ctx)
-    assert inter.outbox[0]["via"] == "response_defer"
-    assert inter.outbox[0]["ephemeral"] is True
-    replies = [entry for entry in inter.outbox if entry["via"] == "followup"]
-    assert replies and all(entry["ephemeral"] is True for entry in replies)
-    assert any("16 分" in (entry["content"] or "") for entry in replies)
-    assert any("青铜" in (entry["content"] or "") for entry in replies)
+    inter, view = await open_hub(ALICE)
+    entry = inter.outbox[-1]
+    assert entry["via"] == "response"
+    assert entry["ephemeral"] is True
+    assert [button.label for button in view.children] == ["个人", "排行榜", "游戏"]
+
+    board_inter, board_view = await press_hub(view, "排行榜", ALICE)
+    assert board_inter.outbox[-1]["via"] == "response_edit"
+    description = board_inter.outbox[-1]["embed"].description
+    assert "16 分" in description
+    assert "青铜" in description
+    assert [button.label for button in board_view.children] == ["返回"]
+
+    back_inter, home = await press_hub(board_view, "返回", ALICE)
+    assert back_inter.outbox[-1]["via"] == "response_edit"
+    assert [button.label for button in home.children] == ["个人", "排行榜", "游戏"]
+
+    profile_inter, profile_view = await press_hub(home, "个人", ALICE)
+    assert profile_inter.outbox[-1]["via"] == "response_edit"
+    assert "本赛季积分" in profile_inter.outbox[-1]["embed"].description
+    assert [button.label for button in profile_view.children] == [
+        "每日领取",
+        "取消挑战",
+        "返回",
+    ]
 
     await bank.set_balance(members[ALICE], 4)
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("每日领取").callback(cog, ctx)
-    assert inter.outbox[0]["via"] == "response_defer"
-    assert inter.outbox[0]["ephemeral"] is True
+    claim_inter, _ = await press_hub(profile_view, "每日领取", ALICE)
+    assert claim_inter.outbox[0]["via"] == "response_edit"
+    assert "今日救济金：已领取" in claim_inter.outbox[0]["embed"].description
     assert any(
         "领取成功" in (entry["content"] or "")
-        for entry in inter.outbox
+        for entry in claim_inter.outbox
         if entry["via"] == "followup"
     )
     assert await balance(ALICE) == 204
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("每日领取").callback(cog, ctx)
+    claim_inter, _ = await press_hub(profile_view, "每日领取", ALICE)
+    assert claim_inter.outbox[0]["via"] == "response_edit"
+    assert "今日救济金：已领取" in claim_inter.outbox[0]["embed"].description
     assert any(
         "今天已经领过了" in (entry["content"] or "")
-        for entry in inter.outbox
+        for entry in claim_inter.outbox
         if entry["via"] == "followup"
     )
     assert await balance(ALICE) == 204
@@ -6023,9 +6031,17 @@ async def test_slash_challenge_accept_and_cancel():
     import rpsarena
 
     await reset()
-    group = bot.get_command("猜拳天梯")
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("挑战").callback(cog, ctx)
+    inter, view = await open_hub(ALICE)
+    _, games = await press_hub(view, "游戏", ALICE)
+    assert [button.label for button in games.children] == ["猜拳", "断桥", "返回"]
+    _, rps = await press_hub(games, "猜拳", ALICE)
+    assert [button.label for button in rps.children] == [
+        "发起挑战",
+        "应战",
+        "取消挑战",
+        "返回",
+    ]
+    inter, _ = await press_hub(rps, "发起挑战", ALICE)
     assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
     modal = next(
         entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
@@ -6038,18 +6054,15 @@ async def test_slash_challenge_accept_and_cancel():
     token, record = await single_pending()
     assert record["challenger_id"] == ALICE
 
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("取消挑战").callback(cog, ctx)
+    inter, _ = await press_hub(rps, "取消挑战", ALICE)
     assert any("已取消你的挑战" in text for text in texts(inter))
     assert inter.outbox[-1]["ephemeral"] is True
     assert (await state())["pending"] == {}
     assert pending_field() is None
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("取消挑战").callback(cog, ctx)
+    inter, _ = await press_hub(rps, "取消挑战", ALICE)
     assert any("你没有等待应战的挑战" in text for text in texts(inter))
 
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("挑战").callback(cog, ctx)
+    inter, _ = await press_hub(rps, "发起挑战", ALICE)
     modal = next(
         entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
     )
@@ -6057,8 +6070,11 @@ async def test_slash_challenge_accept_and_cancel():
     submit = FakeInteraction(members[ALICE])
     submit.message = None
     await modal.on_submit(submit)
-    ctx, inter = slash_ctx(BOB)
-    await group.get_command("应战").callback(cog, ctx)
+
+    bob_inter, bob_view = await open_hub(BOB)
+    _, bob_games = await press_hub(bob_view, "游戏", BOB)
+    _, bob_rps = await press_hub(bob_games, "猜拳", BOB)
+    inter, _ = await press_hub(bob_rps, "应战", BOB)
     assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
     view = next(entry["view"] for entry in inter.outbox if entry["via"] == "response")
     assert isinstance(view, rpsarena.AcceptView)
@@ -6075,10 +6091,9 @@ async def test_slash_record_command():
     await member_conf(ALICE).wins.set(9)
     await member_conf(ALICE).losses.set(1)
     await member_conf(ALICE).season.set(0)
-    group = bot.get_command("猜拳天梯")
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("我的战绩").callback(cog, ctx)
-    text = next(entry["content"] for entry in inter.outbox if entry["via"] == "followup")
+    _, view = await open_hub(ALICE)
+    inter, _ = await press_hub(view, "个人", ALICE)
+    text = inter.outbox[-1]["embed"].description
     assert "本赛季积分 0 分（青铜），0 局 0 胜 0 负。" in text
     assert "今日救济金：未领取。" in text
     assert inter.outbox[-1]["ephemeral"] is True
@@ -6088,9 +6103,9 @@ async def test_slash_record_command():
     await member_conf(ALICE).losses.set(3)
     await member_conf(ALICE).season.set(1)
     await member_conf(ALICE).claim_day.set(rpsarena._beijing_day(time.time()))
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("我的战绩").callback(cog, ctx)
-    text = next(entry["content"] for entry in inter.outbox if entry["via"] == "followup")
+    _, view = await open_hub(ALICE)
+    inter, _ = await press_hub(view, "个人", ALICE)
+    text = inter.outbox[-1]["embed"].description
     assert "本赛季积分 120 分（黄金），11 局 8 胜 3 负。" in text
     assert "今日救济金：已领取。" in text
 
@@ -6151,27 +6166,15 @@ async def test_admin_commands_slash_and_prefix():
 
 async def test_prefix_member_commands_only_hint():
     await reset()
-    group = bot.get_command("猜拳天梯")
-    for name in ("排行榜", "每日领取", "挑战", "应战"):
-        ctx = prefix_ctx(ALICE)
-        await group.get_command(name).callback(cog, ctx)
-        assert [message.content for message in ctx.sent] == [
-            "请使用斜杠命令，或点击面板上的按钮。"
-        ]
-        data = await state()
-        assert data["pending"] == {}
-        assert data["matches"] == {}
-        assert await balance(ALICE) == 1000
-    bridge = bot.get_command("断桥")
-    for name in ("开桌", "加入", "离桌", "开始", "取消"):
-        ctx = prefix_ctx(ALICE)
-        await bridge.get_command(name).callback(cog, ctx)
-        assert [message.content for message in ctx.sent] == [
-            "请使用斜杠命令，或点击面板上的按钮。"
-        ]
-        data = await state()
-        assert data["bridge_tables"] == {}
-        assert await balance(ALICE) == 1000
+    ctx = prefix_ctx(ALICE)
+    await bot.get_command("黑暗决斗").callback(cog, ctx)
+    assert [message.content for message in ctx.sent] == [
+        "请使用斜杠命令 /黑暗决斗。"
+    ]
+    data = await state()
+    assert data["pending"] == {}
+    assert data["matches"] == {}
+    assert await balance(ALICE) == 1000
 
 
 async def test_admin_gate_and_pipeline():
@@ -6204,9 +6207,10 @@ async def test_admin_gate_and_pipeline():
 
 async def test_stale_stake_modal_after_reopen():
     await reset()
-    group = bot.get_command("猜拳天梯")
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("挑战").callback(cog, ctx)
+    _, view = await open_hub(ALICE)
+    _, games = await press_hub(view, "游戏", ALICE)
+    _, rps = await press_hub(games, "猜拳", ALICE)
+    inter, _ = await press_hub(rps, "发起挑战", ALICE)
     modal = next(
         entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
     )
@@ -6224,27 +6228,31 @@ async def test_stale_stake_modal_after_reopen():
 async def test_closed_ladder_refuses_member_commands():
     await reset()
     await cog.config.guild(guild).message_id.set(0)
-    group = bot.get_command("猜拳天梯")
-    for name in ("排行榜", "每日领取", "挑战", "应战"):
-        ctx, inter = slash_ctx(ALICE)
-        await group.get_command(name).callback(cog, ctx)
-        assert any("天梯尚未开启" in text for text in texts(inter)), name
-        assert (await state())["pending"] == {}
-        assert (await state())["matches"] == {}
-        assert await balance(ALICE) == 1000
-    bridge = bot.get_command("断桥")
-    for name, expected in (
-        ("开桌", "天梯尚未开启"),
-        ("加入", "天梯尚未开启"),
-        ("离桌", "断桥桌已失效"),
-        ("开始", "断桥桌已失效"),
-        ("取消", "断桥桌已失效"),
-    ):
-        ctx, inter = slash_ctx(ALICE)
-        await bridge.get_command(name).callback(cog, ctx)
-        assert any(expected in text for text in texts(inter)), name
-        assert (await state())["bridge_tables"] == {}
-        assert await balance(ALICE) == 1000
+    ctx, inter = slash_ctx(ALICE)
+    await bot.get_command("黑暗决斗").callback(cog, ctx)
+    assert any("天梯尚未开启" in text for text in texts(inter))
+    assert (await state())["pending"] == {}
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 1000
+
+
+async def test_stale_duel_hub_refused():
+    await reset()
+    _, view = await open_hub(ALICE)
+    await cog.config.guild(guild).message_id.set(MESSAGE_ID + 1)
+    for label in ("个人", "排行榜", "游戏"):
+        inter, _ = await press_hub(view, label, ALICE)
+        assert any("已失效" in text for text in texts(inter)), label
+        assert not any(entry["via"] == "response_edit" for entry in inter.outbox), label
+
+
+async def test_duel_hub_rejects_other_members():
+    await reset()
+    _, view = await open_hub(ALICE)
+    inter = FakeInteraction(members[BOB])
+    assert await view.interaction_check(inter) is False
+    assert await press(view, "个人", inter) is False
+    assert inter.outbox == []
 
 
 async def test_relief_deposit_after_credit_keeps_the_day():
@@ -6732,21 +6740,11 @@ async def test_slash_close_refusal_answers_once():
 
 
 async def test_slash_commands_defer_once():
-    group = bot.get_command("猜拳天梯")
     admin = bot.get_command("rpsarena")
-    bridge = bot.get_command("断桥")
     cases = (
         ("关闭", admin, {}, "天梯已关闭"),
         ("结算赛季", admin, {"season_end": int(time.time()) - 1}, "本赛季已结算"),
         ("兑换码", admin, {}, "已加入第 1 名"),
-        ("每日领取", group, {"balances": {ALICE: 4}}, "领取成功"),
-        ("排行榜", group, {}, "你还没有战绩"),
-        ("我的战绩", group, {}, "本赛季积分"),
-        ("取消挑战", group, {}, "你没有等待应战的挑战"),
-        ("加入", bridge, {}, "当前没有断桥桌"),
-        ("离桌", bridge, {}, "断桥桌已失效"),
-        ("开始", bridge, {}, "断桥桌已失效"),
-        ("取消", bridge, {}, "断桥桌已失效"),
     )
     for name, owner, overrides, expected in cases:
         await reset(**overrides)
@@ -6785,9 +6783,10 @@ async def test_slash_challenge_modal_and_accept_defer_behavior():
     import rpsarena
 
     await reset()
-    group = bot.get_command("猜拳天梯")
-    ctx, inter = slash_ctx(ALICE)
-    await group.get_command("挑战").callback(cog, ctx)
+    _, view = await open_hub(ALICE)
+    _, games = await press_hub(view, "游戏", ALICE)
+    _, rps = await press_hub(games, "猜拳", ALICE)
+    inter, _ = await press_hub(rps, "发起挑战", ALICE)
     assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
     modal = next(
         entry["modal"] for entry in inter.outbox if entry["via"] == "response_modal"
@@ -6822,8 +6821,10 @@ async def test_slash_challenge_modal_and_accept_defer_behavior():
     assert [entry["via"] for entry in dup_submit.outbox] == ["response_defer", "edit_original"]
     assert "你已有挑战正在等待应战" in dup_submit.outbox[1]["content"]
 
-    ctx, inter = slash_ctx(BOB)
-    await group.get_command("应战").callback(cog, ctx)
+    bob_inter, bob_view = await open_hub(BOB)
+    _, bob_games = await press_hub(bob_view, "游戏", BOB)
+    _, bob_rps = await press_hub(bob_games, "猜拳", BOB)
+    inter, _ = await press_hub(bob_rps, "应战", BOB)
     assert not any(entry["via"] == "response_defer" for entry in inter.outbox)
     views = [
         entry["view"]
@@ -6834,27 +6835,49 @@ async def test_slash_challenge_modal_and_accept_defer_behavior():
     assert views[0].presser_id == BOB
 
 
+async def test_hub_actions_defer_once():
+    await reset(balances={ALICE: 4})
+    _, view = await open_hub(ALICE)
+    inter, _ = await press_hub(view, "个人", ALICE)
+    assert inter.outbox[-1]["via"] == "response_edit"
+    profile = inter.outbox[-1]["view"]
+    inter, _ = await press_hub(profile, "每日领取", ALICE)
+    edits = [entry for entry in inter.outbox if entry["via"] == "response_edit"]
+    assert len(edits) == 1 and "今日救济金：已领取" in edits[0]["embed"].description
+    answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+    assert len(answers) == 1 and "领取成功" in (answers[0]["content"] or "")
+    inter, _ = await press_hub(profile, "取消挑战", ALICE)
+    defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+    assert len(defers) == 1 and defers[0]["ephemeral"] is True
+    answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+    assert len(answers) == 1 and "你没有等待应战的挑战" in (answers[0]["content"] or "")
+
+    await reset()
+    _, view = await open_hub(ALICE)
+    _, games = await press_hub(view, "游戏", ALICE)
+    _, bridge = await press_hub(games, "断桥", ALICE)
+    for label, expected in (
+        ("加入", "当前没有断桥桌"),
+        ("离桌", "断桥桌已失效"),
+        ("开始", "断桥桌已失效"),
+        ("取消", "断桥桌已失效"),
+    ):
+        inter, _ = await press_hub(bridge, label, ALICE)
+        defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
+        assert len(defers) == 1, label
+        assert defers[0]["ephemeral"] is True, label
+        answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
+        assert len(answers) == 1, (label, answers)
+        assert expected in (answers[0]["content"] or ""), (label, answers)
+
 
 async def test_prefix_commands_never_defer():
-    group = bot.get_command("猜拳天梯")
     admin = bot.get_command("rpsarena")
-    bridge = bot.get_command("断桥")
     cases = (
         ("开启", admin, "panel"),
         ("关闭", admin, "天梯已关闭"),
         ("结算赛季", admin, "本赛季已结算"),
         ("兑换码", admin, "已加入第 1 名"),
-        ("排行榜", group, "请使用斜杠命令"),
-        ("我的战绩", group, "本赛季积分"),
-        ("每日领取", group, "请使用斜杠命令"),
-        ("挑战", group, "请使用斜杠命令"),
-        ("应战", group, "请使用斜杠命令"),
-        ("取消挑战", group, "你没有等待应战的挑战"),
-        ("开桌", bridge, "请使用斜杠命令"),
-        ("加入", bridge, "请使用斜杠命令"),
-        ("离桌", bridge, "请使用斜杠命令"),
-        ("开始", bridge, "请使用斜杠命令"),
-        ("取消", bridge, "请使用斜杠命令"),
     )
     for name, owner, expected in cases:
         await reset()
@@ -6874,11 +6897,18 @@ async def test_prefix_commands_never_defer():
         else:
             assert expected in (ctx.sent[0].content or ""), (name, ctx.sent[0].content)
 
+    await reset()
+    ctx = prefix_ctx(ALICE)
+    await bot.get_command("黑暗决斗").callback(cog, ctx)
+    assert ctx.interaction is None
+    assert len(ctx.sent) == 1
+    assert "请使用斜杠命令 /黑暗决斗。" in ctx.sent[0].content
+
 
 async def test_command_pipeline():
     await reset()
     admin = bot.get_command("rpsarena")
-    member_group = bot.get_command("猜拳天梯")
+    member_cmd = bot.get_command("黑暗决斗")
     admin_member = members[ALICE]
     admin_member.guild_permissions = discord.Permissions(manage_guild=True)
     normal_member = members[CAROL]
@@ -6893,10 +6923,10 @@ async def test_command_pipeline():
         assert await cog.config.guild(guild).codes() == {"1": ["CODE-PIPE"]}
         assert any("已加入第 1 名" in (message.content or "") for message in ctx.sent)
 
-        ctx = pipeline_ctx(normal_member, member_group.get_command("我的战绩"), "")
+        ctx = pipeline_ctx(normal_member, member_cmd, "")
         ctx.permissions = discord.Permissions.none()
-        await member_group.get_command("我的战绩").invoke(ctx)
-        assert any("本赛季积分" in (message.content or "") for message in ctx.sent)
+        await member_cmd.invoke(ctx)
+        assert any("请使用斜杠命令" in (message.content or "") for message in ctx.sent)
 
         await cog.config.guild(guild).codes.set({})
         ctx = pipeline_ctx(normal_member, admin.get_command("兑换码"), "1 CODE-NO")
@@ -6910,7 +6940,7 @@ async def test_command_pipeline():
         assert await cog.config.guild(guild).codes() == {}
         assert ctx.sent == []
 
-        for group in (member_group, admin):
+        for group in (member_cmd, admin):
             dm_ctx = pipeline_ctx(normal_member, group, "")
             dm_ctx.guild = None
             try:
@@ -6930,8 +6960,10 @@ async def test_accept_command_view_store_start():
     await reset()
     challenge_inter = await challenge(ALICE)
     token = next(iter((await state())["pending"]))
-    ctx, inter = slash_ctx(BOB)
-    await bot.get_command("猜拳天梯").get_command("应战").callback(cog, ctx)
+    bob_inter, bob_view = await open_hub(BOB)
+    _, bob_games = await press_hub(bob_view, "游戏", BOB)
+    _, bob_rps = await press_hub(bob_games, "猜拳", BOB)
+    inter, _ = await press_hub(bob_rps, "应战", BOB)
     view = next(entry["view"] for entry in inter.outbox if entry["via"] == "response")
     assert isinstance(view, rpsarena.AcceptView)
     select = view.children[0]
@@ -8510,6 +8542,8 @@ TESTS = (
     test_admin_gate_and_pipeline,
     test_stale_stake_modal_after_reopen,
     test_closed_ladder_refuses_member_commands,
+    test_stale_duel_hub_refused,
+    test_duel_hub_rejects_other_members,
     test_relief_deposit_after_credit_keeps_the_day,
     test_relief_deposit_before_credit_keeps_the_day,
     test_relief_transfer_after_failed_save_keeps_the_day,
@@ -8523,6 +8557,7 @@ TESTS = (
     test_slash_close_answers_and_refunds,
     test_slash_close_refusal_answers_once,
     test_slash_commands_defer_once,
+    test_hub_actions_defer_once,
     test_slash_open_defers_public_and_posts_panel,
     test_slash_challenge_modal_and_accept_defer_behavior,
     test_prefix_commands_never_defer,
