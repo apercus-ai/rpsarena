@@ -5,8 +5,9 @@ import time
 
 import discord
 from redbot.core import bank, commands
+from redbot.core.utils.chat_formatting import pagify
 
-from .economy import ENTRY, KEY, Pending, Rejected, TablePayments, prize_total, split_prize
+from .economy import ENTRY, KEY, Pending, Rejected, TablePayments, currency_label, prize_total, split_prize
 from .game import Game, ROUNDS, SIDES
 
 log = logging.getLogger("red.minority")
@@ -16,7 +17,21 @@ ROUND_DELAY = 8
 NO_PINGS = discord.AllowedMentions.none()
 
 
-def result_card(game, result, currency, awards=None, fee=0, pending=False):
+def entry_label(action, currency):
+    label = f"{action} · {ENTRY} {currency}"
+    return label if len(label.encode("utf-16-le")) <= 160 else f"{action} · {ENTRY}"
+
+
+def payment_status(record, uid):
+    key = str(uid)
+    if key in record.get("uncertain", {}):
+        return "待核对"
+    return "待发" if key in record.get("due", {}) else "到账"
+
+
+def result_card(game, result, currency, awards=None, fee=0, pending=None):
+    currency = currency_label(currency)
+    pending = pending or {}
     counts = result.counts
     title = f"第 {game.round} 轮 · 🍑 {counts['peach']} 票  /  🍈 {counts['lime']} 票"
     if result.winner:
@@ -52,16 +67,14 @@ def result_card(game, result, currency, awards=None, fee=0, pending=False):
             embed.title = title
             groups = {}
             for uid, amount in awards.items():
-                groups.setdefault(amount, []).append(f"<@{uid}>")
+                groups.setdefault((amount, payment_status(pending, uid)), []).append(f"<@{uid}>")
             payments = []
-            for amount, names in groups.items():
+            for (amount, status), names in groups.items():
                 gain = amount - ENTRY
                 each = "每人" if len(names) > 1 else ""
                 net = f"净赚 {gain}" if gain >= 0 else f"净支出 {-gain}"
-                if pending:
-                    payments.append(f"{'、'.join(names)} {each}应得 {amount} {currency}（奖金待发或核对）")
-                    continue
-                payments.append(f"{'、'.join(names)} {each}到账 {amount} {currency}（{net}）")
+                detail = f"（{net}）" if status == "到账" else ""
+                payments.append(f"{'、'.join(names)} {each}{status} {amount} {currency}{detail}")
             outcome = ("\n".join(payments) + f"\n公共奖池 +{fee} {currency}（10%）"
                        + f"\n\n第 {game.round} 轮 · 🍑 {counts['peach']} 票 / 🍈 {counts['lime']} 票\n" + outcome)
             bluffs = game.bluffs()
@@ -75,8 +88,9 @@ def result_card(game, result, currency, awards=None, fee=0, pending=False):
             embed.title = "全桌打平 · 入场费已退回"
             outcome = f"五轮都没人得分，每人退回 {ENTRY} {currency}，不抽成。\n" + outcome
             if pending:
-                embed.title = "全桌打平 · 退款待核对"
-                outcome = f"每人应退 {ENTRY} {currency}，不抽成。"
+                embed.title = "全桌打平 · 部分退款未结清"
+                statuses = [f"<@{uid}> {payment_status(pending, uid)}" for uid in game.players]
+                outcome = f"每人应退 {ENTRY} {currency}，不抽成。\n" + "、".join(statuses)
     else:
         embed.set_footer(text="8 秒后开下一轮 · 本场积分不影响猜拳天梯排名")
     embed.description = outcome + "\n\n本场排名 · 放话 → 实投 · 本轮加分与总分\n" + "\n".join(rows)
@@ -90,7 +104,7 @@ class Table:
         self.send = send
         self.host = host
         self.wallet = wallet
-        self.currency = currency
+        self.currency = currency_label(currency)
         self.players = [self.host]
         self.game = None
         self.view = None
@@ -100,11 +114,16 @@ class Table:
 
     async def post(self, *args, **kwargs):
         message = await self.send(*args, **kwargs, allowed_mentions=NO_PINGS)
-        self.wallet.arena._schedule_delete(message, self.channel.guild)
+        self.cog.schedule_delete(self.wallet.arena, message, self.channel.guild)
         return message
 
     async def stage(self, phase):
         view = self.view = Stage(self, phase)
+        if phase == "join":
+            async with self.wallet.lock:
+                end = await self.wallet.cfg.season_end()
+                if end:
+                    view.deadline = min(view.deadline, end)
         try:
             self.message = await self.send(
                 embed=view.card(), view=view, allowed_mentions=NO_PINGS
@@ -126,7 +145,7 @@ class Table:
         finally:
             view.stop()
             if self.message is not None:
-                self.wallet.arena._schedule_delete(self.message, self.channel.guild)
+                self.cog.schedule_delete(self.wallet.arena, self.message, self.channel.guild)
             # A seat that was admitted before the deadline may still be paying.
             async with self.gate:
                 problem = view.problem
@@ -135,12 +154,14 @@ class Table:
             raise Pending(problem)
         text = None
         if phase == "join":
-            if view.cancelled:
+            async with self.wallet.lock:
+                expired = self.wallet.arena._bridge_season_over(await self.wallet.cfg.all())
+            if expired:
+                text = "赛季已结束，本桌取消。"
+            elif view.cancelled:
                 text = "房主取消了本场。"
             elif len(self.players) < 3:
                 text = "报名不足 3 人，已散桌。"
-            elif self.wallet.arena._bridge_season_over(await self.wallet.cfg.all()):
-                text = "赛季已结束，本桌取消。"
             elif not await self.wallet.can_pay_prize(self.players):
                 text = "有人领取冠军奖金后会超过余额上限，本桌取消。"
         if text:
@@ -166,7 +187,7 @@ class Table:
                 if high:
                     winners = [uid for uid in self.players if self.game.scores[uid] == high]
                     awards, fee = split_prize(len(self.players), winners)
-                pending = False
+                pending = None
                 try:
                     if awards:
                         await self.wallet.settle(self.players, awards, fee)
@@ -174,9 +195,9 @@ class Table:
                         await self.wallet.finish()
                 except Exception:
                     # Only report prize obligations once the verdict is durable.
-                    if awards and not (await self.wallet.read() or {}).get("decided"):
+                    pending = await self.wallet.read() or {}
+                    if awards and not pending.get("decided"):
                         raise
-                    pending = True
                     log.exception("Outstanding minority payments in %s", self.channel.id)
                 self.finalized = True
                 card = result_card(self.game, result, self.currency, awards, fee, pending)
@@ -202,7 +223,7 @@ class Stage(discord.ui.View):
         self.started = False
         self.problem = None
         if phase == "join":
-            self.add_action(f"加入 · {ENTRY} {table.currency}", "join", discord.ButtonStyle.green)
+            self.add_action(entry_label("加入", table.currency), "join", discord.ButtonStyle.green)
             self.add_action("退出", "leave")
             self.add_action("开始", "start", discord.ButtonStyle.blurple)
             self.add_action("取消", "cancel")
@@ -287,8 +308,15 @@ class Stage(discord.ui.View):
             return "已取消，正在退还入场费。"
         if len(table.players) < 3:
             raise Rejected("至少需要 3 人。")
-        self.started = True
-        return "开局！"
+        async with table.wallet.lock:
+            data = await table.wallet.cfg.all()
+            if table.wallet.arena._bridge_season_over(data):
+                self.cancelled = True
+                return "赛季已结束，正在退还入场费。"
+            if self.is_finished() or time.time() >= self.deadline:
+                raise Rejected("报名已截止，请看频道里的最新消息。")
+            self.started = True
+        return "正在开局。"
 
     def card(self, closed=False):
         players = self.table.players
@@ -327,7 +355,7 @@ class Replay(discord.ui.View):
     def __init__(self, cog, currency):
         super().__init__(timeout=300)
         self.cog = cog
-        self.again.label = f"再来一局 · {ENTRY} {currency}"
+        self.again.label = entry_label("再来一局", currency)
 
     @discord.ui.button(label="再来一局", style=discord.ButtonStyle.green)
     async def again(self, interaction, button):
@@ -352,6 +380,15 @@ class Minority(commands.Cog):
         self.rooms = {}
         self.unloaded = False
         self.cooldowns = {}
+        self.deletions = bot.__dict__.setdefault("_minority_deletions", set())
+
+    def schedule_delete(self, arena, message, guild):
+        # Use the arena's TTL policy, but a reload of either cog must not
+        # discard the timer. Only closed stages are scheduled.
+        if message is not None:
+            task = asyncio.create_task(arena._ttl_sweep(message, guild, None))
+            self.deletions.add(task)
+            task.add_done_callback(self.deletions.discard)
 
     async def cog_load(self):
         if self.bot.is_ready():
@@ -423,38 +460,56 @@ class Minority(commands.Cog):
     @commands.command(name="少数派对账")
     @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
-    async def reconcile(self, ctx, action: str = "查询", token: str = ""):
-        """查询、重试本频道账款，或用 已执行/未执行 编号 确认一笔转账。"""
+    async def reconcile(self, ctx, action: str = "查询", token: str = "", channel_id: str = ""):
+        """列表、查询/重试 [频道ID]、已执行/未执行 编号 [频道ID]。默认本频道。"""
         arena = self.bot.get_cog("RPSArena")
         if not arena:
             await ctx.send("请先加载猜拳天梯。")
             return
-        wallet = TablePayments(arena, ctx.guild, ctx.channel.id)
-        async with wallet.lock:
-            if ctx.channel.id in self.tables:
-                reply = "本桌仍在游戏中。"
-            elif action == "查询":
-                record = await wallet.read() or {}
-                lines = [f"<@{uid}> 应付 {amount}" for uid, amount in record.get("due", {}).items()
-                         if uid not in record.get("uncertain", {})]
-                for uid, item in record.get("uncertain", {}).items():
-                    lines.append(f"<@{uid}> 待核对 {item['delta']:+d} · {item['id']}")
-                if "transfer" in record:
-                    lines.append("有旧版未确认记录，请先执行重试以生成核对编号。")
-                reply = "\n".join(lines) or "本频道没有未结账款。"
-            elif action in ("重试", "已执行", "未执行"):
-                try:
-                    if action != "重试":
-                        await wallet.resolve_locked(token, action == "已执行")
-                    await wallet.finish_locked()
-                except (Pending, Rejected) as exc:
-                    reply = str(exc)
-                else:
-                    reply = "本频道账款已结清。"
-            else:
-                reply = "可用操作：查询、重试、已执行 编号、未执行 编号。"
-        message = await ctx.send(reply, allowed_mentions=NO_PINGS)
-        arena._schedule_delete(message, ctx.guild)
+        try:
+            async with arena._lock(ctx.guild):
+                reply = await self.review_locked(arena, ctx, action, token, channel_id)
+        except (Pending, Rejected) as exc:
+            reply = str(exc)
+        except Exception:
+            log.exception("Minority review interrupted in %s", ctx.guild.id)
+            reply = "对账中断，请重新查询未结款项后再操作。"
+        for page in pagify(reply):
+            message = await ctx.send(page, allowed_mentions=NO_PINGS)
+            self.schedule_delete(arena, message, ctx.guild)
+
+    async def review_locked(self, arena, ctx, action, token, channel_id):
+        if action == "列表":
+            records = await arena.config.guild(ctx.guild).minority_tables()
+            ids = [key for key in records if int(key) not in self.tables]
+            return "未结桌的频道 ID：\n" + "\n".join(ids) if ids else "本服没有未结桌。"
+        if action in ("查询", "重试"):
+            if channel_id:
+                raise Rejected("查询或重试只需填写一个频道 ID。")
+            channel_id = token
+        elif action not in ("已执行", "未执行"):
+            raise Rejected("可用操作：列表、查询、重试、已执行 编号、未执行 编号。")
+        if channel_id and (not channel_id.isdecimal() or len(channel_id) > 20):
+            raise Rejected("请填写数字频道 ID。")
+        target = int(channel_id or ctx.channel.id)
+        wallet = TablePayments(arena, ctx.guild, target)
+        record = await wallet.read()
+        if not record:
+            return "本服该频道没有未结账款。"
+        if target in self.tables:
+            return "本桌仍在游戏中。"
+        if action == "查询":
+            lines = [f"<@{uid}> 应付 {amount}" for uid, amount in record.get("due", {}).items()
+                     if uid not in record.get("uncertain", {})]
+            for uid, item in record.get("uncertain", {}).items():
+                lines.append(f"<@{uid}> 待核对 {item['delta']:+d} · {item['id']}")
+            if "transfer" in record:
+                lines.append("有旧版未确认记录，请先执行重试以生成核对编号。")
+            return "\n".join(lines) or "本桌无待付款项，可执行重试清理。"
+        if action != "重试":
+            await wallet.resolve_locked(token, action == "已执行")
+        await wallet.finish_locked()
+        return "该频道账款已结清。"
 
     async def play(self, channel, host, send, panel_id=None):
         arena = self.bot.get_cog("RPSArena")
@@ -465,7 +520,7 @@ class Minority(commands.Cog):
 
         async def notify(text):
             message = await send(text, allowed_mentions=NO_PINGS)
-            arena._schedule_delete(message, channel.guild)
+            self.schedule_delete(arena, message, channel.guild)
 
         if channel.id in self.tables:
             await notify("本频道已有一桌少数派，请等这场结束。")

@@ -1,11 +1,18 @@
 """Admission and payout records share RPSArena's guild lock and pool commit."""
+import logging
 import secrets
 from types import SimpleNamespace
 
 from redbot.core import bank
 
+log = logging.getLogger("red.minority")
 ENTRY = 20
 KEY = "minority_tables"
+
+
+def currency_label(name):
+    # Leave room for the full 20-seat leaderboard even with non-BMP characters.
+    return name if len(name) <= 100 else name[:99] + "…"
 
 
 def prize_total(count):
@@ -53,7 +60,7 @@ class TablePayments:
             member = self.member(uid)
             before = await bank.get_balance(member)
             if before + delta < 0:
-                currency = await bank.get_currency_name(self.guild)
+                currency = currency_label(await bank.get_currency_name(self.guild))
                 raise Rejected(f"余额不足，入场需要 {ENTRY} {currency}。")
             limit = await bank.get_max_balance(self.guild)
             if limit and before + delta > limit:
@@ -177,8 +184,19 @@ class TablePayments:
                 await self.transfer(record, int(key), amount)
             except Pending as exc:
                 blocked.append(str(exc))
+            except Exception:
+                # A failed write can leave our local receipt ahead of storage.
+                # Only continue from a fresh, authoritative ledger. If even
+                # that read fails, abort without writing stale state back.
+                log.exception("Payment interrupted in channel %s", self.key)
+                record = await self.read()
+                if not record:
+                    raise
+                if key in record["due"] and key not in record.get("uncertain", {}):
+                    blocked.append(f"<@{key}> 的款项待发。")
         if record.get("uncertain"):
-            blocked.append("有转账结果未确认，请管理员使用少数派对账。")
+            names = "、".join(f"<@{uid}>" for uid in record["uncertain"])
+            blocked.append(f"{names} 的转账结果待核对。")
         if blocked:
             raise Pending(" ".join(blocked))
         await self.cfg.clear_raw(KEY, self.key)

@@ -284,6 +284,187 @@ async def test_refund_cannot_interleave_with_global_claim():
         await h.bank.set_global(False)
 
 
+async def test_global_stake_blocks_other_guild_until_confirmation():
+    other = h.FakeGuild(h.GUILD2_ID)
+    other.add_member(h.FakeMember(A, other, "alice"))
+    await h.cog.config.guild(other).message_id.set(h.MESSAGE2_ID)
+    await h.bank.set_global(True)
+    try:
+        for uid in (A, B):
+            await h.bank.set_balance(h.members[uid], 1000)
+        w = wallet(h.CHANNEL2_ID, other)
+        match = dict(h.CRASHED, charged=[False, False], taking=[False, False])
+        cfg = h.cog.config.guild(h.guild)
+        await cfg.matches.set({"crash": match})
+        save = h.cog._save_match
+        raced = None
+
+        async def interleave(cfg, record):
+            nonlocal raced
+            await save(cfg, record)
+            if record["taking"][0] and not raced:
+                raced = asyncio.create_task(w.enter(A, host=True))
+                await asyncio.sleep(.05)
+                assert not raced.done()
+            if record["charged"][0] and not record["taking"][1] and not record["charged"][1]:
+                assert not raced.done()
+
+        async with h.cog._lock(h.guild):
+            with patch.object(h.cog, "_save_match", interleave):
+                assert not await h.cog._charge_pair(h.guild, match, h.members[A], h.members[B])
+        await raced
+        assert await h.balance(A) == 970
+        await h.cog._recover_guild(h.guild)
+        assert await h.balance(A) == 980
+        await w.finish()
+    finally:
+        await h.bank.set_global(False)
+
+
+async def test_one_failed_prize_does_not_block_peer_or_replay():
+    w = wallet()
+    for uid in (A, B, C):
+        await w.enter(uid, host=uid == A)
+    deposit = h.bank.deposit_credits
+
+    async def fail_first(member, amount):
+        if member.id == A:
+            raise OSError("bank disconnected")
+        return await deposit(member, amount)
+
+    with patch.object(h.bank, "deposit_credits", fail_first):
+        try:
+            await w.settle([A, B, C], {A: 27, B: 27}, 6)
+        except Pending:
+            pass
+    await cog.recover()
+    assert await h.balance(A) == 980 and await h.balance(B) == 1007
+    record = await w.read()
+    assert record["due"] == {str(A): 27} and str(A) in record["uncertain"]
+    assert (await h.state())["pool"] == 6
+
+
+async def test_partial_awards_are_grouped_by_status():
+    w = wallet()
+    for uid in (A, B, C):
+        await w.enter(uid, host=uid == A)
+    await h.bank.set_balance(h.members[A], 930)
+    table = minority.Table(cog, h.channel, A, w, "credits", h.channel.send)
+    table.players = [A, B, C]
+
+    async def play_stage(phase):
+        if phase == "vote":
+            solo = {1: A, 2: C, 3: A, 4: C}.get(table.game.round)
+            for uid in table.players:
+                table.game.vote(uid, "lime" if uid == solo else "peach")
+        return True
+
+    await h.bank.set_max_balance(1000, h.guild)
+    try:
+        with patch.object(table, "stage", play_stage), patch.object(minority, "ROUND_DELAY", 0):
+            await table.run()
+        text = h.channel.sent[-1]["embed"].description
+        assert f"<@{A}> 到账 27" in text and f"<@{C}> 待发 27" in text
+        assert (await w.read())["due"] == {str(C): 27}
+    finally:
+        await h.bank.set_max_balance(h.default_max_balance, h.guild)
+    await w.finish()
+    assert await h.balance(A) == 957 and await h.balance(C) == 1007
+
+
+async def test_lost_config_ack_never_overwritten_by_peer():
+    w = wallet()
+    await w.enter(A, host=True)
+    await w.enter(B)
+    save = w.save
+
+    async def interrupted(record):
+        if str(A) not in record["due"] and str(B) in record["due"]:
+            raise OSError("confirmation lost")
+        await save(record)
+
+    with patch.object(w, "save", interrupted):
+        try:
+            await w.finish()
+        except Pending:
+            pass
+    await cog.recover()
+    record = await w.read()
+    assert record["due"] == {str(A): 20} and str(A) in record["uncertain"]
+    assert await h.balance(A) == await h.balance(B) == 1000
+
+
+async def test_admin_review_deleted_channel_and_storage_error():
+    ctx = h.FakeCtx(h.guild, h.channel, h.members[A])
+    w = wallet(h.CHANNEL2_ID)
+    await w.enter(B, host=True)
+
+    async def review(*args):
+        await cog.reconcile.callback(cog, ctx, *args)
+        return ctx.sent[-1].content
+
+    assert w.key in await review("列表")
+    assert "没有" in await review()
+    with patch.object(h.bank, "deposit_credits", side_effect=OSError("offline")):
+        assert "待核对" in await review("重试", w.key)
+    token = (await w.read())["uncertain"][str(B)]["id"]
+    assert token in await review("查询", w.key)
+    with patch.object(TablePayments, "read", side_effect=OSError("read failure")):
+        assert "中断" in await review("重试", w.key)
+    assert "没有" in await review("未执行", token, str(h.CHANNEL_ID))
+    assert await h.balance(B) == 980
+    assert "结清" in await review("未执行", token, w.key)
+    assert not await w.read() and await h.balance(B) == 1000
+
+
+async def test_long_currency_buttons_and_card():
+    for name in ("桃" * 81, "🍑" * 2500):
+        table = minority.Table(cog, h.channel, A, wallet(), name, h.channel.send)
+        view = minority.Stage(table, "join")
+        replay = minority.Replay(cog, name)
+        assert len(view.children[0].label.encode("utf-16-le")) <= 160
+        assert len(replay.again.label.encode("utf-16-le")) <= 160
+        assert name[:81] in view.card().description
+        assert len(view.card().description) <= 4096
+        replay.stop()
+        view.stop()
+
+
+async def test_season_deadline_and_locked_start():
+    w = wallet()
+    for uid in (A, B, C):
+        await w.enter(uid, host=uid == A)
+    table = minority.Table(cog, h.channel, A, w, "credits", h.channel.send)
+    table.players = [A, B, C]
+    view = minority.Stage(table, "join")
+    async with w.lock:
+        start = asyncio.create_task(press(view, "开始", A))
+        await asyncio.sleep(.01)
+        assert not start.done()
+        end = int(minority.time.time()) - 1
+        await w.cfg.season_end.set(end)
+    assert "赛季" in await start and not view.started
+    view.stop()
+    assert not await table.stage("join")
+    assert table.view.deadline == end
+    assert not await w.read()
+    assert all(value == 1000 for value in [await h.balance(uid) for uid in (A, B, C)])
+
+
+async def test_ttl_survives_arena_unload_and_zero_disables():
+    arena = type(h.cog)(h.bot)
+    message, retained = h.FakeMessage(77), h.FakeMessage(78)
+    with patch.object(arena, "_guild_ttl", return_value=.02):
+        cog.schedule_delete(arena, message, h.guild)
+        arena.cog_unload()
+        await asyncio.sleep(.05)
+        assert message.deleted
+    await arena.config.guild(h.guild).message_ttl.set(0)
+    cog.schedule_delete(arena, retained, h.guild)
+    await asyncio.sleep(.05)
+    assert not retained.deleted
+
+
 async def main():
     global cog
     await h.setup()
