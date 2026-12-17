@@ -534,6 +534,7 @@ async def reset(*, balances=None, **overrides):
         await mcfg.witch_win_streak.set(0)
         await mcfg.witch_loss_streak.set(0)
         await mcfg.witch_best_win_streak.set(0)
+        await mcfg.stat_day.set(0)
 
     await bank.set_currency_name("credits", guild)
     if default_max_balance is not None:
@@ -1144,6 +1145,56 @@ async def test_panel_shows_vacant_then_leader():
     assert panel_message.embed.title == "桃桃市 · 地下赌场"
     assert panel_message.embed.description == panel_description()
     assert pending_field() is None
+
+
+async def test_day_rollover_cuts_display_and_next_match():
+    # 赛季结算被拖延时赛季号不动，昨天的记录仍属于当前赛季；日切改由 stat_day
+    # 承担：00:00 一过，展示立即归零，下一局写入时把昨日计数器清零再累加。
+    import rpsarena
+
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    await reset(season=1)
+    for member_id, (rating, games, wins, losses) in {
+        ALICE: (120, 11, 8, 3),
+        BOB: (16, 1, 1, 0),
+    }.items():
+        mcfg = member_conf(member_id)
+        await mcfg.rating.set(rating)
+        await mcfg.games.set(games)
+        await mcfg.wins.set(wins)
+        await mcfg.losses.set(losses)
+        await mcfg.season.set(1)
+        await mcfg.stat_day.set(yesterday)
+
+    await cog._refresh(guild)
+    assert field_value("榜首") == "虚位以待"
+    content = await cog._leaderboard_text(guild, ALICE)
+    assert "你还没有战绩" in content
+    assert f"<@{ALICE}>" not in content and f"<@{BOB}>" not in content
+    text = await cog._record_text(guild, members[ALICE])
+    assert "本赛季积分 120 分（黄金），0 局 0 胜 0 负。" in text
+
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
+    )
+    await asyncio.wait_for(task, 5)
+    today = rpsarena._beijing_day(time.time())
+    # 胜者 BOB、败者 ALICE：计数器都从昨日的记录清零后重新累加。
+    assert await member_conf(BOB).games() == 1
+    assert await member_conf(BOB).wins() == 1
+    assert await member_conf(BOB).losses() == 0
+    assert await member_conf(BOB).stat_day() == today
+    assert await member_conf(ALICE).games() == 1
+    assert await member_conf(ALICE).wins() == 0
+    assert await member_conf(ALICE).losses() == 1
+    assert await member_conf(ALICE).stat_day() == today
+    # 积分沿用昨日赛内值再按本局增减，并未被重置为初始分。
+    assert await member_conf(ALICE).rating() > 50
+    assert "1 局 0 胜 1 负" in await cog._leaderboard_text(guild, ALICE)
+    assert "1 局 1 胜 0 负" in await cog._leaderboard_text(guild, BOB)
+    assert field_value("榜首").startswith(f"<@{ALICE}>")
 
 
 async def test_both_timeout_refunds():
@@ -6146,6 +6197,8 @@ async def test_slash_record_command():
     await member_conf(ALICE).wins.set(8)
     await member_conf(ALICE).losses.set(3)
     await member_conf(ALICE).season.set(1)
+    # The counters only display for a record written today.
+    await member_conf(ALICE).stat_day.set(rpsarena._beijing_day(time.time()))
     await member_conf(ALICE).claim_day.set(rpsarena._beijing_day(time.time()))
     _, view = await open_hub(ALICE)
     inter, _ = await press_hub(view, "个人", ALICE)
@@ -8654,6 +8707,7 @@ TESTS = (
     test_replay_immediately_and_loser_can_play,
     test_leaderboard_order_and_own_line,
     test_panel_shows_vacant_then_leader,
+    test_day_rollover_cuts_display_and_next_match,
     test_both_timeout_refunds,
     test_insufficient_balance_refused,
     test_self_accept_refused,

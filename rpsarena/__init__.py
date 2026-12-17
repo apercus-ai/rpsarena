@@ -126,7 +126,10 @@ def _games_played(data: dict, season: int) -> int:
     )
 
 
-def _standings(members: dict, season: int):
+def _standings(members: dict, season: int, stat_day: int = 0):
+    # stat_day filters the display: a record last written on an earlier day counts
+    # for zero until a match is written again. Prize payouts leave it at 0 so a
+    # settlement that lands late still ranks the season it is closing out.
     rows = [
         (
             int(member_id),
@@ -137,6 +140,7 @@ def _standings(members: dict, season: int):
         )
         for member_id, data in members.items()
         if _games_played(data, season) > 0
+        and (not stat_day or int(data.get("stat_day") or 0) == stat_day)
     ]
     rows.sort(key=lambda row: (-row[1], row[4], -row[2], row[3], row[0]))
     return rows
@@ -730,6 +734,7 @@ class RPSArena(commands.Cog):
             witch_win_streak=0,
             witch_loss_streak=0,
             witch_best_win_streak=0,
+            stat_day=0,
         )
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
@@ -1275,7 +1280,11 @@ class RPSArena(commands.Cog):
     async def _embed(self, guild: discord.Guild, data: dict) -> discord.Embed:
         currency = await bank.get_currency_name(guild)
         embed = discord.Embed(title="桃桃市 · 地下赌场", color=discord.Color.gold())
-        rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
+        rows = _standings(
+            await self.config.all_members(guild),
+            int(data.get("season") or 0),
+            _beijing_day(time.time()),
+        )
         top = f"<@{rows[0][0]}> {rows[0][1]} 分 {_tier(rows[0][1])}" if rows else "虚位以待"
         embed.add_field(name="榜首", value=top, inline=True)
         embed.add_field(
@@ -1933,14 +1942,31 @@ class RPSArena(commands.Cog):
             # A rating left over from an earlier season was already reset in the summary.
             winner_rating = int(winner_data.get("rating") or 0)
             winner_wins = int(winner_data.get("wins") or 0)
+            winner_losses = int(winner_data.get("losses") or 0)
             if int(winner_data.get("season") or 0) != season:
                 winner_rating = START_RATING
-                winner_wins = 0
             loser_rating = int(loser_data.get("rating") or 0)
             loser_losses = int(loser_data.get("losses") or 0)
+            loser_wins = int(loser_data.get("wins") or 0)
             if int(loser_data.get("season") or 0) != season:
                 loser_rating = START_RATING
+            # The season number only moves when the settlement lands, so the day
+            # mark is what zeroes the counters the moment the day has rolled
+            # over: a record last written yesterday starts this day from zero
+            # (the stale half of an adopted record is dropped with it).
+            today = _beijing_day(time.time())
+            if int(winner_data.get("season") or 0) != season or int(
+                winner_data.get("stat_day") or 0
+            ) != today:
+                winner_wins = 0
+                winner_losses = 0
+                winner_games = 0
+            if int(loser_data.get("season") or 0) != season or int(
+                loser_data.get("stat_day") or 0
+            ) != today:
                 loser_losses = 0
+                loser_wins = 0
+                loser_games = 0
             expected = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
             delta = max(1, round(K_FACTOR * (1 - expected)))
             loser_new = max(0, loser_rating - delta)
@@ -1974,14 +2000,20 @@ class RPSArena(commands.Cog):
             )
             # Only the ladder keys are written: a whole-group write from these reads would
             # revert claim_day and anything else written while the match was running.
+            # wins/losses/games carry their freshly computed day values, so a day
+            # rollover zeroes the stale half in the same writes that add this match.
             await winner_cfg.rating.set(winner_rating + delta)
             await winner_cfg.wins.set(winner_wins + 1)
+            await winner_cfg.losses.set(winner_losses)
             await winner_cfg.games.set(winner_games + 1)
             await winner_cfg.season.set(season)
+            await winner_cfg.stat_day.set(today)
             await loser_cfg.rating.set(loser_new)
             await loser_cfg.losses.set(loser_losses + 1)
+            await loser_cfg.wins.set(loser_wins)
             await loser_cfg.games.set(loser_games + 1)
             await loser_cfg.season.set(season)
+            await loser_cfg.stat_day.set(today)
             try:
                 await bank.deposit_credits(_bank_member(guild, winner_id), prize)
             except Exception:
@@ -2726,7 +2758,11 @@ class RPSArena(commands.Cog):
     ) -> str:
         if data is None:
             data = await self.config.guild(guild).all()
-        rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
+        rows = _standings(
+            await self.config.all_members(guild),
+            int(data.get("season") or 0),
+            _beijing_day(time.time()),
+        )
         lines = [_rank_line(index + 1, *row) for index, row in enumerate(rows[:10])]
         own = next((index for index, row in enumerate(rows) if row[0] == user_id), None)
         if own is None:
@@ -2790,9 +2826,17 @@ class RPSArena(commands.Cog):
         member_data = await member_cfg.all()
         if int(member_data.get("season") or 0) == season:
             rating = int(member_data.get("rating") or 0)
-            wins = int(member_data.get("wins") or 0)
-            losses = int(member_data.get("losses") or 0)
-            games = _games_played(member_data, season)
+            if int(member_data.get("stat_day") or 0) == _beijing_day(time.time()):
+                wins = int(member_data.get("wins") or 0)
+                losses = int(member_data.get("losses") or 0)
+                games = _games_played(member_data, season)
+            else:
+                # The counters belong to an earlier day: the season number only
+                # moves when the settlement lands, so the day mark is what
+                # zeroes them the moment the day has rolled over.
+                wins = 0
+                losses = 0
+                games = 0
         else:
             rating = START_RATING
             wins = 0
@@ -4207,13 +4251,31 @@ class RPSArena(commands.Cog):
                 "failed": True,
             }
         season = int(verdict.get("season") or 0)
+        today = _beijing_day(time.time())
         for member_id, row in (verdict.get("ratings") or {}).items():
             member_cfg = self.config.member_from_ids(guild.id, int(member_id))
+            member_data = await member_cfg.all()
+            member_day = int(member_data.get("stat_day") or 0)
+            # The row holds the absolute values as of the verdict, but only a member
+            # already written today may keep them: otherwise the replay would
+            # resurface an earlier day's counters, so the stale base is cut and
+            # this table lands as the day's first game (a bridge table adds
+            # exactly one game and never a win or a loss).
+            if member_day == today:
+                games = int(row.get("games") or 0)
+                wins = int(row.get("wins") or 0)
+                losses = int(row.get("losses") or 0)
+            else:
+                games = 1 if int(row.get("games") or 0) else 0
+                wins = 0
+                losses = 0
             await member_cfg.rating.set(int(row.get("rating") or 0))
-            await member_cfg.games.set(int(row.get("games") or 0))
-            await member_cfg.wins.set(int(row.get("wins") or 0))
-            await member_cfg.losses.set(int(row.get("losses") or 0))
+            await member_cfg.games.set(games)
+            await member_cfg.wins.set(wins)
+            await member_cfg.losses.set(losses)
             await member_cfg.season.set(season)
+            if member_day != today:
+                await member_cfg.stat_day.set(today)
         text = str(record.get("text") or verdict.get("text") or "")
         if not record.get("committed"):
             fresh = await cfg.all()

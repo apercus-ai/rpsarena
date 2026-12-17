@@ -1057,6 +1057,8 @@ async def test_settlement_replays_absolute_elo_over_existing_rps_stats():
         await member_cfg.wins.set(wins)
         await member_cfg.losses.set(losses)
         await member_cfg.season.set(2)
+        # The seeded stats are this season's, so they carry today's day mark.
+        await member_cfg.stat_day.set(rpsarena._beijing_day(time.time()))
     await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
     assert await tables() == {}
     # Absolute Elo from the existing season ratings, not a relative bump.
@@ -1102,6 +1104,33 @@ async def test_first_bridge_of_season_resets_old_wins_and_losses():
     assert await base.member_conf(ALICE).rating() == 12
     assert await base.member_conf(BOB).rating() == 0
     assert await base.member_conf(CAROL).rating() == 0
+
+
+async def test_bridge_commit_cuts_yesterday_counters():
+    # 结算落地前赛季号不动，昨天的绝对快照不得在今天复活成当日战绩：
+    # 提交时把旧日计数器清零，这一桌按当日第一局落账。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(100)
+        await member_cfg.games.set(5)
+        await member_cfg.wins.set(3)
+        await member_cfg.losses.set(2)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+
+    await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+
+    today = rpsarena._beijing_day(time.time())
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        assert await member_cfg.season() == 2
+        assert await member_cfg.games() == 1
+        assert await member_cfg.wins() == 0
+        assert await member_cfg.losses() == 0
+        assert await member_cfg.stat_day() == today
 
 
 async def test_payout_cap_note_is_written_to_the_card():
@@ -2099,6 +2128,7 @@ TESTS = (
     test_settlement_commits_fee_leftover_and_absolute_ratings,
     test_settlement_replays_absolute_elo_over_existing_rps_stats,
     test_first_bridge_of_season_resets_old_wins_and_losses,
+    test_bridge_commit_cuts_yesterday_counters,
     test_payout_cap_note_is_written_to_the_card,
     test_final_panel_send_failure_falls_back_to_card_text,
     test_five_player_split_games_increment_and_elo,
