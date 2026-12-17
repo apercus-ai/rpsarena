@@ -1,4 +1,4 @@
-"""Assert-based tests for 一桃杀三士.
+"""Assert-based tests for 二桃杀三士.
 
 Run from the workspace root:
 
@@ -64,8 +64,8 @@ async def reset(**overrides):
     cog._ttl_followups.clear()
     await base.reset(**overrides)
     rpsarena.WITCH_WAIT = 300
-    rpsarena.WITCH_POISON_TIMEOUT = 30.0
-    rpsarena.WITCH_TURN_TIMEOUT = 30.0
+    rpsarena.WITCH_POISON_TIMEOUT = 60.0
+    rpsarena.WITCH_TURN_TIMEOUT = 60.0
     rpsarena.REVENGE_TIMEOUT = 60.0
 
 
@@ -180,6 +180,30 @@ async def start_game(
 # ---------------------------------------------------------------------------
 
 
+async def test_economy_rule_helpers():
+    await reset()
+    assert rules.pot_split(rpsarena.WITCH_STAKE, rpsarena.WITCH_PLAYERS) == (90, 10)
+    assert rules.streak_bonus(3, 0) == (30, 0)
+    assert rules.streak_bonus(2, 2) == (0, 0)
+    assert rules.streak_bonus(4, 5) == (40, 50)
+    assert rules.next_streak(2, 0, 2, True) == (3, 0, 3)
+    assert rules.next_streak(3, 0, 3, False) == (0, 1, 3)
+    assert rules.next_streak(0, 2, 0, False) == (0, 3, 0)
+    members_data = {
+        ALICE: {"witch_wins": 2, "witch_losses": 1, "witch_win_streak": 2, "witch_loss_streak": 0, "witch_best_win_streak": 2},
+        BOB: {"witch_wins": 2, "witch_losses": 0, "witch_win_streak": 2, "witch_loss_streak": 0, "witch_best_win_streak": 2},
+        CAROL: {"witch_wins": 1, "witch_losses": 0, "witch_win_streak": 1, "witch_loss_streak": 0, "witch_best_win_streak": 1},
+        DAVE: {},
+    }
+    rows = rules.leaderboard_rows(members_data)
+    assert [row["id"] for row in rows] == [BOB, ALICE, CAROL]
+    assert rows[0]["rate"] == 100 and rows[1]["rate"] == 66
+    assert rules.leaderboard_rows({str(ALICE): {"witch_wins": 1, "witch_losses": 1}}) == [
+        {"id": ALICE, "wins": 1, "losses": 1, "games": 2, "rate": 50,
+         "win_streak": 0, "loss_streak": 0, "best": 0}
+    ]
+
+
 async def test_rules_collision_and_reveal():
     await reset()
     assert rules.remaining([1, 3]) == [2, 4, 5, 6, 7, 8, 9]
@@ -216,10 +240,12 @@ async def test_open_posts_invitation_and_persists_metadata():
     stored = (await base.state())["witch_table"]
     assert stored["token"] == token
     assert stored["host_id"] == ALICE
+    assert stored["stake"] == 50
+    assert stored["charged"] == [True]
     assert "poisons" not in stored
     assert "eaten" not in stored
     assert abs((table["expires_at"] - table["created_at"]) - rpsarena.WITCH_WAIT) < 1
-    assert await base.balance(ALICE) == 1000
+    assert await base.balance(ALICE) == 950
     assert any("毒桃宴已摆下" in text for text in base.texts(inter))
     assert cog._witch_busy(guild.id, ALICE) is True
     assert cog._witch_busy(guild.id, BOB) is False
@@ -233,15 +259,15 @@ async def test_open_posts_invitation_and_persists_metadata():
 async def test_menu_and_slash_commands():
     await reset()
     menu_inter = interaction(ALICE)
-    await base.choose(menu_inter, "一桃设宴")
+    await base.choose(menu_inter, "二桃设宴")
     token, table = next(iter(cog._witch_tables.items()))
     assert table["host_id"] == ALICE
     join_inter = interaction(BOB)
-    await base.choose(join_inter, "一桃赴宴")
+    await base.choose(join_inter, "二桃赴宴")
     assert table["state"] == "choosing"
     assert table["players"] == [ALICE, BOB]
 
-    group = base.bot.get_command("一桃杀三士")
+    group = base.bot.get_command("二桃杀三士")
     assert isinstance(group, base.commands.HybridGroup)
     for name in ("设宴", "赴宴", "撤宴"):
         assert group.get_command(name) is not None
@@ -270,22 +296,23 @@ async def test_duel_hub_witch_page():
     assert [button.label for button in games.children] == [
         "猜拳",
         "断桥",
-        "一桃",
+        "二桃",
         "返回",
     ]
-    witch_inter, witch_page = await base.press_hub(games, "一桃", ALICE)
-    assert witch_inter.outbox[-1]["embed"].title == "黑暗决斗 · 一桃杀三士"
+    witch_inter, witch_page = await base.press_hub(games, "二桃", ALICE)
+    assert witch_inter.outbox[-1]["embed"].title == "黑暗决斗 · 二桃杀三士"
     assert [button.label for button in witch_page.children] == [
         "设宴",
         "赴宴",
         "撤宴",
+        "二桃榜",
         "返回",
     ]
 
     back_inter, back_page = await base.press_hub(witch_page, "返回", ALICE)
     assert back_inter.outbox[-1]["embed"].title == "黑暗决斗 · 选择游戏"
     assert back_page is not None
-    _, witch_page = await base.press_hub(back_page, "一桃", ALICE)
+    _, witch_page = await base.press_hub(back_page, "二桃", ALICE)
 
     open_inter, _ = await base.press_hub(witch_page, "设宴", ALICE)
     assert any("毒桃宴已摆下" in text for text in base.texts(open_inter))
@@ -300,12 +327,12 @@ async def test_duel_hub_witch_page():
     await base.press_hub(witch_page, "设宴", ALICE)
     _, bob_view = await base.open_hub(BOB)
     _, bob_games = await base.press_hub(bob_view, "游戏", BOB)
-    _, bob_witch = await base.press_hub(bob_games, "一桃", BOB)
+    _, bob_witch = await base.press_hub(bob_games, "二桃", BOB)
     join_inter, _ = await base.press_hub(bob_witch, "赴宴", BOB)
     token, table = next(iter(cog._witch_tables.items()))
     assert table["state"] == "choosing"
     assert table["players"] == [ALICE, BOB]
-    assert any("已赴宴" in text for text in base.texts(join_inter))
+    assert poison_view(join_inter, BOB) is not None
 
 
 async def test_join_sends_private_poison_pickers():
@@ -317,7 +344,7 @@ async def test_join_sends_private_poison_pickers():
     assert table["state"] == "choosing"
     assert table["players"] == [ALICE, BOB]
     assert card.view is None
-    assert "女巫正在下毒" in (card.embed.description or "")
+    assert "念念正在下毒" in (card.embed.description or "")
     alice_view = poison_view(host_inter, ALICE)
     bob_view = poison_view(join_inter, BOB)
     assert alice_view is not bob_view
@@ -326,10 +353,24 @@ async def test_join_sends_private_poison_pickers():
             entry for entry in reversed(inter.outbox) if entry.get("view") is view
         )
         assert entry["ephemeral"] is True
-        assert "女巫端上 9 颗桃子" in (entry.get("content") or "")
+        assert "念念端上 9 颗桃子" in (entry.get("content") or "")
     assert table["poisons"] == {}
-    assert await base.balance(ALICE) == 1000
-    assert await base.balance(BOB) == 1000
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 950
+
+
+async def test_poison_confirmation_uses_witch_name():
+    await reset()
+    host_inter = await open_table(ALICE)
+    await join_table(BOB)
+    picker = poison_view(host_inter, ALICE)
+    inter = interaction(ALICE)
+    await base.press(picker, "3", inter)
+    edits = [
+        entry for entry in inter.outbox if entry.get("via") == "edit_original"
+    ]
+    assert edits and edits[-1]["content"] == "念念给 3 号桃下了毒，别让对家看见。"
+    assert edits[-1]["view"] is None
 
 
 async def test_picker_delivery_does_not_hold_the_guild_lock():
@@ -360,7 +401,6 @@ async def test_picker_delivery_does_not_hold_the_guild_lock():
         assert any("已经开席" in text for text in base.texts(carol))
         gate.set()
         await asyncio.wait_for(join_task, timeout=2.0)
-        assert any("已赴宴" in text for text in base.texts(bob_inter))
         assert table["poisons"] == {ALICE: 4}
         bob_picker = poison_view(bob_inter, BOB)
         with rule("first_player", lambda players: ALICE):
@@ -418,6 +458,7 @@ async def test_cancel_host_only_and_before_start():
     assert any("毒桃宴已撤席" in text for text in base.texts(host))
     assert cog._witch_tables == {}
     assert (await base.state())["witch_table"] == {}
+    assert await base.balance(ALICE) == 1000
     assert "毒桃宴已撤席" in (card.embed.description or "")
     assert card.view is None
     assert card.id in cog._ttl_tasks
@@ -444,6 +485,7 @@ async def test_invitation_expiry():
         return not cog._witch_tables and (await base.state())["witch_table"] == {}
 
     await wait_until(expired, label="invitation expiry")
+    assert await base.balance(ALICE) == 1000
     assert "无人赴宴" in (card.embed.description or "")
     assert card.view is None
     assert card.id in cog._ttl_tasks
@@ -463,6 +505,7 @@ async def test_join_after_deadline_is_refused_and_cancels_table():
     assert any("无人赴宴" in text for text in base.texts(joined))
     assert cog._witch_tables == {}
     assert (await base.state())["witch_table"] == {}
+    assert await base.balance(ALICE) == 1000
     assert "无人赴宴" in (card.embed.description or "")
 
 
@@ -538,6 +581,8 @@ async def test_failed_poison_picker_cancels_table():
     assert any("无法发送私密下毒消息" in text for text in base.texts(joined))
     assert cog._witch_tables == {}
     assert (await base.state())["witch_table"] == {}
+    assert await base.balance(ALICE) == 1000
+    assert await base.balance(BOB) == 1000
     assert "毒桃宴取消" in (card.embed.description or "")
     assert card.view is None
 
@@ -549,7 +594,7 @@ async def test_invitation_button_joins_the_card_table_only():
     card = cog._witch_messages[token]
     joined = interaction(BOB)
     await base.press(card.view, "赴宴", joined)
-    assert any("已赴宴" in text for text in base.texts(joined))
+    assert poison_view(joined, BOB) is not None
     assert table["state"] == "choosing"
     assert table["players"] == [ALICE, BOB]
 
@@ -612,7 +657,7 @@ async def test_persist_failure_does_not_leave_transitions_stuck():
             message
             for message in channel.messages.values()
             if getattr(getattr(message, "embed", None), "title", "")
-            == "一桃杀三士 · 毒桃宴"
+            == "二桃杀三士 · 毒桃宴"
         ]
         assert cards
         assert "发布失败" in (cards[-1].embed.description or "")
@@ -650,7 +695,7 @@ async def test_persist_failure_does_not_leave_transitions_stuck():
         assert isinstance(card.view, rules.WitchCardView)
         assert table.get("turn_task") is not None
         bitten = await eat(card, ALICE, 1)
-        assert any("吃掉了 1 号桃" in text for text in base.texts(bitten))
+        assert not any("吃掉了 1 号桃" in text for text in base.texts(bitten))
         assert table["turn_id"] == BOB
         assert table.get("turn_task") is not None
     finally:
@@ -808,8 +853,13 @@ async def test_distinct_poisons_and_own_poison_loss():
     assert f"2 号 · <@{ALICE}> 下的毒" in reveal
     assert f"7 号 · <@{BOB}> 下的毒" in reveal
     assert card.id in cog._ttl_tasks
-    assert await base.balance(ALICE) == 1000
-    assert await base.balance(BOB) == 1000
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 1040
+    assert (await base.state())["pool"] == 10
+    description = card.embed.description or ""
+    assert "胜者获得 90 credits" in description
+    assert "10 credits 进入奖池" in description
+    assert field(card.embed, "押注").startswith("每人 50 credits")
     assert await base.member_conf(ALICE).rating() == 0
     assert await base.member_conf(BOB).games() == 0
 
@@ -864,7 +914,7 @@ async def test_poison_timeout_random():
         await cog._witch_poison_timeout(guild, token, BOB, time.monotonic() - 1)
     playing = cog._witch_tables[token]
     assert playing["poisons"] == {ALICE: 4, BOB: 6}
-    assert "时间到，女巫替你选了 6 号。" in (bob_handle.content or "")
+    assert "时间到，念念替你选了 6 号。" in (bob_handle.content or "")
     assert isinstance(card.view, rules.WitchCardView)
 
 
@@ -1086,7 +1136,11 @@ async def test_finished_result_survives_restart_cleanup_retry():
         cog._witch_clear_token = original
     stored = (await base.state())["witch_table"]
     assert stored["state"] == "finished"
-    assert "poisons" not in stored and "eaten" not in stored
+    assert "poisons" not in stored
+    assert stored["eaten"] == [1]
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 1040
+    assert (await base.state())["pool"] == 10
     description = card.embed.description or ""
     cog.cog_unload()
     fresh = rpsarena.RPSArena(base.bot)
@@ -1097,6 +1151,9 @@ async def test_finished_result_survives_restart_cleanup_retry():
         assert (card.embed.description or "") == description
         assert "取消" not in (card.embed.description or "")
         assert card.id in fresh._ttl_tasks
+        assert await base.balance(ALICE) == 950
+        assert await base.balance(BOB) == 1040
+        assert (await base.state())["pool"] == 10
     finally:
         base.unpatch_guild_lookup()
         fresh.cog_unload()
@@ -1115,8 +1172,11 @@ async def test_failed_result_publication_is_retried_before_new_hosting():
     card.edit = fail_edit
     await eat(card, ALICE, 1)
     assert table["token"] in cog._witch_pending_results
-    assert (await base.state())["witch_table"]["state"] == "playing"
+    assert (await base.state())["witch_table"]["state"] == "finished"
     assert "毒桃宴散场" not in (card.embed.description or "")
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 1040
+    assert (await base.state())["pool"] == 10
     card.edit = original_edit
 
     opener = await open_table(CAROL)
@@ -1126,6 +1186,8 @@ async def test_failed_result_publication_is_retried_before_new_hosting():
     new_token, new_table = next(iter(cog._witch_tables.items()))
     assert new_table["host_id"] == CAROL
     assert new_token != table["token"]
+    assert await base.balance(CAROL) == 950
+    assert await base.balance(BOB) == 1040
 
 
 async def test_queued_result_retries_without_a_new_host():
@@ -1174,7 +1236,7 @@ async def test_deleted_pending_result_is_reposted_and_unblocks_hosting():
         message
         for message in channel.messages.values()
         if getattr(getattr(message, "embed", None), "title", "")
-        == "一桃杀三士 · 毒桃宴"
+        == "二桃杀三士 · 毒桃宴"
         and "毒桃宴散场" in (message.embed.description or "")
     ]
     assert results
@@ -1308,41 +1370,34 @@ async def test_cancelled_join_aborts_table_and_retires_pickers():
             join_task.cancel()
 
 
-async def test_recovery_preserves_published_result_when_storage_still_playing():
+async def test_witch_finished_storage_failure_refunds_once_across_reload():
     await reset()
-    host_inter, join_inter, table, card = await start_game(
-        ALICE, BOB, poison1=1, poison2=2, first=ALICE
-    )
-    original_persist = cog._witch_persist
-    original_clear = cog._witch_clear_token
+    _, _, table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    original = cog._witch_persist
 
-    async def fail_persist(_guild, _table):
+    async def fail(_guild, _table):
         return False
 
-    async def fail_clear(_guild, _token):
-        return False
-
-    cog._witch_persist = fail_persist
-    cog._witch_clear_token = fail_clear
+    cog._witch_persist = fail
     try:
         await eat(card, ALICE, 1)
     finally:
-        cog._witch_persist = original_persist
-        cog._witch_clear_token = original_clear
-    stored = (await base.state())["witch_table"]
-    assert stored["state"] == "playing"
-    description = card.embed.description or ""
+        cog._witch_persist = original
     cog.cog_unload()
     fresh = rpsarena.RPSArena(base.bot)
     base.patch_guild_lookup()
     try:
         await fresh.cog_load()
         assert (await base.state())["witch_table"] == {}
-        assert (card.embed.description or "") == description
-        assert "取消" not in (card.embed.description or "")
     finally:
         base.unpatch_guild_lookup()
         fresh.cog_unload()
+    assert "押注已退回" in (card.embed.description or "") or "取消" in (
+        card.embed.description or ""
+    )
+    assert await base.balance(ALICE) == 1000
+    assert await base.balance(BOB) == 1000
+    assert (await base.state())["pool"] == 0
 
 
 async def test_recovery_keeps_record_when_card_fetch_fails():
@@ -1366,6 +1421,7 @@ async def test_recovery_keeps_record_when_card_fetch_fails():
         stored = (await base.state())["witch_table"]
         assert stored["token"] == token
         assert "毒桃宴" in (card.embed.description or "")
+        assert await base.balance(ALICE) == 1000
     finally:
         channel.fetch_message = original
         base.unpatch_guild_lookup()
@@ -1388,6 +1444,8 @@ async def test_reload_recovery_cancels_witch_and_clears_config():
         ALICE, BOB, poison1=3, poison2=7, first=ALICE
     )
     token = table["token"]
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 950
     cog.cog_unload()
     assert cog._witch_tables == {}
     assert cog._witch_views == {}
@@ -1418,17 +1476,459 @@ async def test_close_cancels_witch_table():
     await cog._close(ctx)
     assert cog._witch_tables == {}
     assert (await base.state())["witch_table"] == {}
+    assert await base.balance(ALICE) == 1000
+    assert await base.balance(BOB) == 1000
     assert "天梯已关闭，毒桃宴散去" in (card.embed.description or "")
     assert card.view is None
     assert panel.deleted is True
 
 
+async def test_witch_open_join_charge_and_cancel_refunds():
+    await reset()
+    await open_table(ALICE)
+    assert await base.balance(ALICE) == 950
+    token, table = next(iter(cog._witch_tables.items()))
+    stored = (await base.state())["witch_table"]
+    assert stored["stake"] == 50
+    assert stored["charged"] == [True]
+    assert "poisons" not in stored and "eaten" not in stored
+    host = interaction(ALICE)
+    await cog._witch_cancel(host, token)
+    assert any("毒桃宴已撤席" in text for text in base.texts(host))
+    assert await base.balance(ALICE) == 1000
+    assert (await base.state())["witch_table"] == {}
+
+    await reset()
+    await open_table(ALICE)
+    await join_table(BOB)
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 950
+    ctx = base.FakeCtx(guild, channel, members[ALICE])
+    await cog._close(ctx)
+    assert cog._witch_tables == {}
+    assert await base.balance(ALICE) == 1000
+    assert await base.balance(BOB) == 1000
+    assert (await base.state())["pool"] == 0
+    assert (await base.state())["witch_table"] == {}
+
+
+async def test_witch_insufficient_balance_rejects_open_and_join():
+    await reset(balances={ALICE: 49, BOB: 49})
+    rejected = await open_table(ALICE)
+    assert any("余额不足" in text for text in base.texts(rejected))
+    assert cog._witch_tables == {}
+    await base.bank.set_balance(members[ALICE], 1000)
+    await open_table(ALICE)
+    assert await base.balance(ALICE) == 950
+    token, _table = next(iter(cog._witch_tables.items()))
+    refused = await join_table(BOB)
+    assert any("余额不足" in text for text in base.texts(refused))
+    assert cog._witch_tables[token]["state"] == "waiting"
+    assert await base.balance(BOB) == 49
+    await cog._witch_cancel(interaction(ALICE), token)
+    assert await base.balance(ALICE) == 1000
+
+
+async def test_witch_winner_payout_pool_and_text():
+    await reset()
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=2, poison2=7, first=ALICE)
+    loser = await eat(card, ALICE, 2)
+    assert any("自罚一杯" in text for text in base.texts(loser))
+    assert await base.balance(ALICE) == 950
+    assert await base.balance(BOB) == 1040
+    assert (await base.state())["pool"] == 10
+    description = card.embed.description or ""
+    assert "胜者获得 90 credits" in description
+    assert "10 credits 进入奖池" in description
+    assert field(card.embed, "押注").startswith("每人 50 credits")
+
+
+async def test_witch_payout_retry_after_bank_failure():
+    await reset()
+    _, _, table, card = await start_game(ALICE, BOB, poison1=2, poison2=7, first=ALICE)
+    real_deposit = base.bank.deposit_credits
+    failed = {"done": False}
+
+    async def flaky(member, amount):
+        if member.id == BOB and not failed["done"]:
+            failed["done"] = True
+            raise RuntimeError("bank down")
+        return await real_deposit(member, amount)
+
+    base.bank.deposit_credits = flaky
+    try:
+        await eat(card, ALICE, 2)
+    finally:
+        base.bank.deposit_credits = real_deposit
+    assert (await base.state())["witch_table"]["state"] == "finished"
+    assert await base.balance(BOB) == 950
+    assert table["token"] in cog._witch_pending_results
+    async with cog._lock(guild):
+        assert await cog._witch_retry_pending_results_locked(guild)
+    assert await base.balance(BOB) == 1040
+    assert await base.balance(ALICE) == 950
+    assert (await base.state())["pool"] == 10
+    assert (await base.state())["witch_table"] == {}
+
+
+async def test_witch_ending_win_streak_pays_bonus_from_loser():
+    await reset()
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_wins.set(3)
+    await alice_cfg.witch_win_streak.set(3)
+    await alice_cfg.witch_best_win_streak.set(3)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    await eat(card, ALICE, 1)
+    assert await base.balance(ALICE) == 920
+    assert await base.balance(BOB) == 1070
+    assert (await base.state())["pool"] == 10
+    description = card.embed.description or ""
+    assert "终结了 <@%s> 的 3 连胜" % ALICE in description
+    assert "30 credits" in description
+    loser_data = await alice_cfg.all()
+    assert loser_data["witch_loss_streak"] == 1
+    assert loser_data["witch_win_streak"] == 0
+    assert loser_data["witch_losses"] == 1
+    bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    winner_data = await bob_cfg.all()
+    assert winner_data["witch_win_streak"] == 1
+    assert winner_data["witch_best_win_streak"] == 1
+
+
+async def test_witch_comeback_bonus_taken_from_loser():
+    await reset()
+    bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    await bob_cfg.witch_losses.set(3)
+    await bob_cfg.witch_loss_streak.set(3)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    await eat(card, ALICE, 1)
+    assert await base.balance(ALICE) == 920
+    assert await base.balance(BOB) == 1070
+    description = card.embed.description or ""
+    assert "结束 3 连败" in description
+    assert "30 credits" in description
+    winner_data = await bob_cfg.all()
+    assert winner_data["witch_win_streak"] == 1
+    assert winner_data["witch_loss_streak"] == 0
+
+
+async def test_witch_both_streak_bonuses_stack():
+    await reset()
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    await alice_cfg.witch_win_streak.set(3)
+    await bob_cfg.witch_loss_streak.set(4)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    await eat(card, ALICE, 1)
+    assert await base.balance(ALICE) == 880
+    assert await base.balance(BOB) == 1110
+    description = card.embed.description or ""
+    assert "3 连胜" in description and "4 连败" in description
+    assert "30 credits" in description and "40 credits" in description
+
+
+async def test_witch_streak_bonus_clamped_by_balance():
+    await reset(balances={ALICE: 60})
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_win_streak.set(3)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    await eat(card, ALICE, 1)
+    assert await base.balance(ALICE) == 0
+    assert await base.balance(BOB) == 1050
+    assert "只付了 10/30" in (card.embed.description or "")
+
+    await reset(balances={ALICE: 50})
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_win_streak.set(3)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    await eat(card, ALICE, 1)
+    assert await base.balance(ALICE) == 0
+    assert await base.balance(BOB) == 1040
+    assert "只付了 0/30" in (card.embed.description or "")
+
+
+async def test_witch_cancelled_game_leaves_streaks_unchanged():
+    await reset()
+    seeds = {
+        ALICE: (2, 1, 2, 0, 2),
+        BOB: (1, 2, 0, 2, 1),
+    }
+    for player_id, values in seeds.items():
+        cfg_ = cog.config.member_from_ids(guild.id, player_id)
+        wins, losses, win_streak, loss_streak, best = values
+        await cfg_.witch_wins.set(wins)
+        await cfg_.witch_losses.set(losses)
+        await cfg_.witch_win_streak.set(win_streak)
+        await cfg_.witch_loss_streak.set(loss_streak)
+        await cfg_.witch_best_win_streak.set(best)
+    await open_table(ALICE)
+    await join_table(BOB)
+    assert len(cog._witch_tables) == 1
+    ctx = base.FakeCtx(guild, channel, members[ALICE])
+    await cog._close(ctx)
+    assert cog._witch_tables == {}
+    assert (await base.state())["witch_table"] == {}
+    for player_id, values in seeds.items():
+        data = await cog.config.member_from_ids(guild.id, player_id).all()
+        wins, losses, win_streak, loss_streak, best = values
+        assert data["witch_wins"] == wins
+        assert data["witch_losses"] == losses
+        assert data["witch_win_streak"] == win_streak
+        assert data["witch_loss_streak"] == loss_streak
+        assert data["witch_best_win_streak"] == best
+
+
+async def test_witch_refund_survives_failed_card_edit_without_paying_twice():
+    await reset()
+    await open_table(ALICE)
+    await join_table(BOB)
+    original = cog._edit_witch_card
+
+    async def fail_edit(*_args, **_kwargs):
+        return None
+
+    cog._edit_witch_card = fail_edit
+    try:
+        ctx = base.FakeCtx(guild, channel, members[ALICE])
+        await cog._close(ctx)
+    finally:
+        cog._edit_witch_card = original
+    assert await base.balance(ALICE) == 1000
+    assert await base.balance(BOB) == 1000
+    assert (await base.state())["witch_table"] == {}
+
+
+async def test_witch_charge_failure_after_money_moved_refunds():
+    await reset()
+    real_withdraw = base.bank.withdraw_credits
+
+    async def move_then_fail(member, amount):
+        await real_withdraw(member, amount)
+        raise RuntimeError("bank metadata down")
+
+    base.bank.withdraw_credits = move_then_fail
+    try:
+        inter = await open_table(ALICE)
+    finally:
+        base.bank.withdraw_credits = real_withdraw
+    assert any("扣款失败" in text for text in base.texts(inter))
+    assert await base.balance(ALICE) == 1000
+    assert cog._witch_tables == {}
+    assert (await base.state())["witch_table"] == {}
+
+
+async def test_witch_refund_retries_after_external_balance_change():
+    await reset()
+    await open_table(ALICE)
+    await base.bank.deposit_credits(members[ALICE], 10)
+    real_deposit = base.bank.deposit_credits
+    failed = {"done": False}
+
+    async def fail_once(member, amount):
+        if member.id == ALICE and not failed["done"]:
+            failed["done"] = True
+            raise RuntimeError("refund down")
+        return await real_deposit(member, amount)
+
+    base.bank.deposit_credits = fail_once
+    try:
+        ctx = base.FakeCtx(guild, channel, members[ALICE])
+        await cog._close(ctx)
+    finally:
+        base.bank.deposit_credits = real_deposit
+    assert failed["done"] is True
+    assert await base.balance(ALICE) == 1010
+    assert (await base.state())["witch_table"] == {}
+
+
+async def test_witch_bonus_uses_fresh_balance_after_card_edit():
+    await reset()
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_win_streak.set(3)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    original = cog._edit_witch_card
+    debited = {"done": False}
+
+    async def edit_and_debit(guild_, record, text, view=None):
+        if not debited["done"]:
+            debited["done"] = True
+            await base.bank.withdraw_credits(members[ALICE], 30)
+        return await original(guild_, record, text, view=view)
+
+    cog._edit_witch_card = edit_and_debit
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        cog._edit_witch_card = original
+    assert debited["done"] is True
+    assert await base.balance(ALICE) == 890
+    assert await base.balance(BOB) == 1070
+    assert (await base.state())["pool"] == 10
+
+
+async def test_witch_bonus_not_withdrawn_twice_when_prize_retry():
+    await reset()
+    bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    await bob_cfg.witch_loss_streak.set(4)
+    _, _, table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    real_deposit = base.bank.deposit_credits
+    failed = {"done": False}
+
+    async def flaky(member, amount):
+        if member.id == BOB and not failed["done"]:
+            failed["done"] = True
+            raise RuntimeError("bank down")
+        return await real_deposit(member, amount)
+
+    base.bank.deposit_credits = flaky
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        base.bank.deposit_credits = real_deposit
+    assert table["token"] in cog._witch_pending_results
+    assert await base.balance(ALICE) == 910
+    async with cog._lock(guild):
+        assert await cog._witch_retry_pending_results_locked(guild)
+    assert await base.balance(ALICE) == 910
+    assert await base.balance(BOB) == 1080
+    assert (await base.state())["pool"] == 10
+
+
+async def test_witch_verdict_failure_refunds_instead_of_leaving_table():
+    await reset()
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    original = cog._witch_verdict_locked
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("config down")
+
+    cog._witch_verdict_locked = boom
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        cog._witch_verdict_locked = original
+    assert cog._witch_tables == {}
+    assert await base.balance(ALICE) == 1000
+    assert await base.balance(BOB) == 1000
+    assert (await base.state())["witch_table"] == {}
+    assert "押注已退回" in (card.embed.description or "") or "取消" in (
+        card.embed.description or ""
+    )
+
+
+async def test_witch_cap_returns_prize_to_pool_and_updates_card():
+    await reset()
+    await base.bank.set_max_balance(1000, guild)
+    try:
+        _, _, _table, card = await start_game(
+            ALICE, BOB, poison1=1, poison2=2, first=ALICE
+        )
+        await eat(card, ALICE, 1)
+        assert await base.balance(ALICE) == 950
+        assert await base.balance(BOB) == 950
+        data = await base.state()
+        assert data["pool"] == 100
+        assert data["witch_table"] == {}
+        description = card.embed.description or ""
+        assert "赢家余额达到上限" in description
+        assert "已退回奖池" in description
+        assert "胜者获得 90 credits" not in description
+    finally:
+        await base.bank.set_max_balance(base.default_max_balance, guild)
+
+
+async def test_witch_pool_commit_reads_back_after_save_error():
+    await reset()
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+    driver = cog.config._driver
+    real_set = driver.set
+    failed = {"done": False}
+
+    async def set_then_fail(identifier_data, value=None):
+        result = await real_set(identifier_data, value=value)
+        if (
+            not failed["done"]
+            and isinstance(value, dict)
+            and "pool" in value
+        ):
+            failed["done"] = True
+            raise RuntimeError("save reported a failure after committing")
+        return result
+
+    driver.set = set_then_fail
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        driver.set = real_set
+    assert failed["done"] is True
+    assert await base.balance(BOB) == 1040
+    assert await base.balance(ALICE) == 950
+    assert (await base.state())["pool"] == 10
+    assert (await base.state())["witch_table"] == {}
+
+
+async def test_witch_leaderboard_page_and_order():
+    await reset()
+    for member_id, values in (
+        (ALICE, (5, 1, 2, 0, 3)),
+        (BOB, (3, 3, 0, 2, 3)),
+        (CAROL, (1, 0, 1, 0, 1)),
+    ):
+        cfg_ = cog.config.member_from_ids(guild.id, member_id)
+        wins, losses, win_streak, loss_streak, best = values
+        await cfg_.witch_wins.set(wins)
+        await cfg_.witch_losses.set(losses)
+        await cfg_.witch_win_streak.set(win_streak)
+        await cfg_.witch_loss_streak.set(loss_streak)
+        await cfg_.witch_best_win_streak.set(best)
+    _, view = await base.open_hub(ALICE)
+    _, games = await base.press_hub(view, "游戏", ALICE)
+    _, witch_page = await base.press_hub(games, "二桃", ALICE)
+    assert [button.label for button in witch_page.children] == [
+        "设宴", "赴宴", "撤宴", "二桃榜", "返回",
+    ]
+    board_inter, board_view = await base.press_hub(witch_page, "二桃榜", ALICE)
+    entry = board_inter.outbox[-1]
+    assert entry["embed"].title == "黑暗决斗 · 二桃杀三士榜"
+    description = entry["embed"].description
+    assert f"1. <@{ALICE}> — 5 胜 1 负（83%）· 当前 2 连胜 · 最高 3 连胜" in description
+    assert f"2. <@{BOB}> — 3 胜 3 负（50%）· 当前 2 连败 · 最高 3 连胜" in description
+    assert f"3. <@{CAROL}> — 1 胜 0 负（100%）· 当前 1 连胜 · 最高 1 连胜" in description
+    assert "你的排名：1. <@" in description
+    assert [button.label for button in board_view.children] == ["返回"]
+    back_inter, _ = await base.press_hub(board_view, "返回", ALICE)
+    assert back_inter.outbox[-1]["embed"].title == "黑暗决斗 · 二桃杀三士"
+
+    _, view = await base.open_hub(DAVE)
+    _, games = await base.press_hub(view, "游戏", DAVE)
+    _, witch_page = await base.press_hub(games, "二桃", DAVE)
+    dave_inter, _ = await base.press_hub(witch_page, "二桃榜", DAVE)
+    assert "你还没有二桃战绩" in dave_inter.outbox[-1]["embed"].description
+
+
+async def test_witch_leaderboard_appears_in_main_board():
+    await reset()
+    carol = cog.config.member_from_ids(guild.id, CAROL)
+    await carol.witch_wins.set(2)
+    await carol.witch_losses.set(1)
+    await carol.witch_win_streak.set(2)
+    await carol.witch_best_win_streak.set(2)
+    inter = interaction(ALICE)
+    await base.press(base.panel_view(), "排行榜", inter)
+    content = base.texts(inter)[-1]
+    assert "二桃杀三士榜（按胜场）" in content
+    assert f"<@{CAROL}> — 2 胜 1 负（66%）" in content
+    assert "你还没有二桃战绩" in content
+
+
 TESTS = (
+    test_economy_rule_helpers,
     test_rules_collision_and_reveal,
     test_open_posts_invitation_and_persists_metadata,
     test_menu_and_slash_commands,
     test_duel_hub_witch_page,
     test_join_sends_private_poison_pickers,
+    test_poison_confirmation_uses_witch_name,
     test_picker_delivery_does_not_hold_the_guild_lock,
     test_join_rejections_and_private_picker_binding,
     test_cancel_host_only_and_before_start,
@@ -1460,10 +1960,29 @@ TESTS = (
     test_unload_keeps_published_rematch_button_working,
     test_recovery_schedules_orphan_retry_after_card_fetch_failure,
     test_cancelled_join_aborts_table_and_retires_pickers,
-    test_recovery_preserves_published_result_when_storage_still_playing,
+    test_witch_finished_storage_failure_refunds_once_across_reload,
     test_recovery_keeps_record_when_card_fetch_fails,
     test_reload_recovery_cancels_witch_and_clears_config,
     test_close_cancels_witch_table,
+    test_witch_open_join_charge_and_cancel_refunds,
+    test_witch_insufficient_balance_rejects_open_and_join,
+    test_witch_winner_payout_pool_and_text,
+    test_witch_payout_retry_after_bank_failure,
+    test_witch_ending_win_streak_pays_bonus_from_loser,
+    test_witch_comeback_bonus_taken_from_loser,
+    test_witch_both_streak_bonuses_stack,
+    test_witch_streak_bonus_clamped_by_balance,
+    test_witch_cancelled_game_leaves_streaks_unchanged,
+    test_witch_refund_survives_failed_card_edit_without_paying_twice,
+    test_witch_charge_failure_after_money_moved_refunds,
+    test_witch_refund_retries_after_external_balance_change,
+    test_witch_bonus_uses_fresh_balance_after_card_edit,
+    test_witch_bonus_not_withdrawn_twice_when_prize_retry,
+    test_witch_verdict_failure_refunds_instead_of_leaving_table,
+    test_witch_cap_returns_prize_to_pool_and_updates_card,
+    test_witch_pool_commit_reads_back_after_save_error,
+    test_witch_leaderboard_page_and_order,
+    test_witch_leaderboard_appears_in_main_board,
 )
 
 

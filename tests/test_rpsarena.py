@@ -296,6 +296,17 @@ class FakeInteraction:
         )
         return FakeMessage(0)
 
+    async def delete_original_response(self):
+        self.outbox.append(
+            {
+                "via": "delete_original",
+                "content": None,
+                "embed": None,
+                "view": None,
+                "ephemeral": True,
+            }
+        )
+
 
 class FakeCtx:
     next_message_id = 900000
@@ -506,6 +517,11 @@ async def reset(*, balances=None, **overrides):
         await mcfg.season.set(0)
         await mcfg.claim_day.set(0)
         await mcfg.games.set(0)
+        await mcfg.witch_wins.set(0)
+        await mcfg.witch_losses.set(0)
+        await mcfg.witch_win_streak.set(0)
+        await mcfg.witch_loss_streak.set(0)
+        await mcfg.witch_best_win_streak.set(0)
 
     await bank.set_currency_name("credits", guild)
     if default_max_balance is not None:
@@ -1337,9 +1353,9 @@ async def test_game_menu_opens_ephemeral_with_options():
         "断桥离桌",
         "断桥开始",
         "断桥取消",
-        "一桃设宴",
-        "一桃赴宴",
-        "一桃撤宴",
+        "二桃设宴",
+        "二桃赴宴",
+        "二桃撤宴",
     ]
     assert view in cog._temp_views
 
@@ -6046,7 +6062,7 @@ async def test_slash_challenge_accept_and_cancel():
     assert [button.label for button in games.children] == [
         "猜拳",
         "断桥",
-        "一桃",
+        "二桃",
         "返回",
     ]
     _, rps = await press_hub(games, "猜拳", ALICE)
