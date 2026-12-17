@@ -1881,6 +1881,25 @@ async def test_throw_view_rejects_non_player():
     assert await balance(BOB) == 1008
 
 
+async def test_picked_prompt_drops_button_row():
+    await reset()
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    view = await wait_throw_view(accept_inter, BOB)
+    pick_inter = FakeInteraction(members[BOB])
+    await press(view, "石头", pick_inter)
+    # The picked prompt re-renders as plain text: a stripped view cannot be
+    # mis-measured into "…" by narrow-phone button layouts.
+    edit = pick_inter.outbox[-1]
+    assert edit["via"] == "response_edit"
+    assert edit["content"] == "你选择了：石头"
+    assert edit["view"] is None
+    await throw(challenge_inter, ALICE, "剪刀")
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")])
+    await asyncio.wait_for(task, 5)
+    assert await balance(BOB) == 1008
+
+
 async def test_open_creates_panel_and_refuses_while_unsettled():
     await reset()
     challenge_inter = await challenge(ALICE)
@@ -6091,13 +6110,13 @@ async def test_slash_leaderboard_and_claim():
     assert profile_inter.outbox[-1]["via"] == "response_edit"
     assert "本赛季积分" in profile_inter.outbox[-1]["embed"].description
     assert [button.label for button in profile_view.children] == [
-        "每日领取",
-        "取消挑战",
+        "每日",
+        "取消",
         "返回",
     ]
 
     await bank.set_balance(members[ALICE], 4)
-    claim_inter, _ = await press_hub(profile_view, "每日领取", ALICE)
+    claim_inter, _ = await press_hub(profile_view, "每日", ALICE)
     assert claim_inter.outbox[0]["via"] == "response_edit"
     assert "今日救济金：已领取" in claim_inter.outbox[0]["embed"].description
     assert any(
@@ -6106,7 +6125,7 @@ async def test_slash_leaderboard_and_claim():
         if entry["via"] == "followup"
     )
     assert await balance(ALICE) == 204
-    claim_inter, _ = await press_hub(profile_view, "每日领取", ALICE)
+    claim_inter, _ = await press_hub(profile_view, "每日", ALICE)
     assert claim_inter.outbox[0]["via"] == "response_edit"
     assert "今日救济金：已领取" in claim_inter.outbox[0]["embed"].description
     assert any(
@@ -6938,12 +6957,12 @@ async def test_hub_actions_defer_once():
     inter, _ = await press_hub(view, "个人", ALICE)
     assert inter.outbox[-1]["via"] == "response_edit"
     profile = inter.outbox[-1]["view"]
-    inter, _ = await press_hub(profile, "每日领取", ALICE)
+    inter, _ = await press_hub(profile, "每日", ALICE)
     edits = [entry for entry in inter.outbox if entry["via"] == "response_edit"]
     assert len(edits) == 1 and "今日救济金：已领取" in edits[0]["embed"].description
     answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
     assert len(answers) == 1 and "领取成功" in (answers[0]["content"] or "")
-    inter, _ = await press_hub(profile, "取消挑战", ALICE)
+    inter, _ = await press_hub(profile, "取消", ALICE)
     defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
     assert len(defers) == 1 and defers[0]["ephemeral"] is True
     answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
@@ -7714,7 +7733,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     # Non-challenger cannot cancel via the public invitation button.
     bob_cancel = FakeInteraction(members[BOB])
     bob_cancel.message = invite
-    await press(view, "取消挑战", bob_cancel)
+    await press(view, "取消", bob_cancel)
     assert any("只有发起者可以取消这条挑战" in t for t in texts(bob_cancel))
     assert token in (await state())["pending"]
     assert invite.edits == 0
@@ -7722,7 +7741,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     # Challenger cancels via the public invitation button.
     alice_cancel = FakeInteraction(members[ALICE])
     alice_cancel.message = invite
-    await press(view, "取消挑战", alice_cancel)
+    await press(view, "取消", alice_cancel)
     assert any("已取消你的挑战" in t for t in texts(alice_cancel))
     assert (await state())["pending"] == {}
     assert invite.embed.title == "挑战已取消"
@@ -7732,7 +7751,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     # Clicking accept on the cancelled invitation is refused.
     bob_late = FakeInteraction(members[BOB])
     bob_late.message = invite
-    await press(view, "接受挑战", bob_late)
+    await press(view, "接受", bob_late)
     assert any("挑战已失效" in t for t in texts(bob_late))
 
     # One-click accept starts and settles a match cleanly.
@@ -7742,7 +7761,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     invite = channel.messages[record["message_id"]]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = invite
-    task = asyncio.create_task(press(invite.view, "接受挑战", accept_inter))
+    task = asyncio.create_task(press(invite.view, "接受", accept_inter))
     await play_rounds(
         challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
     )
@@ -7844,7 +7863,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     inv = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
     self_inter = FakeInteraction(members[ALICE])
     self_inter.message = inv
-    await press(inv.view, "接受挑战", self_inter)
+    await press(inv.view, "接受", self_inter)
     assert any("不能应战自己的挑战" in t for t in texts(self_inter))
     assert len((await state())["pending"]) == 1
 
@@ -7853,8 +7872,8 @@ async def test_invite_accept_money_refund_and_concurrency():
     bob_inter.message = inv
     carol_inter = FakeInteraction(members[CAROL])
     carol_inter.message = inv
-    t_bob = asyncio.create_task(press(inv.view, "接受挑战", bob_inter))
-    t_carol = asyncio.create_task(press(inv.view, "接受挑战", carol_inter))
+    t_bob = asyncio.create_task(press(inv.view, "接受", bob_inter))
+    t_carol = asyncio.create_task(press(inv.view, "接受", carol_inter))
     await asyncio.sleep(0.05)
     records = await match_records()
     assert len(records) == 1
@@ -7884,7 +7903,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     carol_panel_inter.message = None
     bob_btn_inter = FakeInteraction(members[BOB])
     bob_btn_inter.message = inv
-    t1 = asyncio.create_task(press(inv.view, "接受挑战", bob_btn_inter))
+    t1 = asyncio.create_task(press(inv.view, "接受", bob_btn_inter))
     t2 = asyncio.create_task(select.callback(carol_panel_inter))
     await asyncio.sleep(0.05)
     assert len(await match_records()) == 1
@@ -7914,7 +7933,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     fail_inter = FakeInteraction(members[BOB])
     fail_inter.message = alice_inv
     try:
-        await press(alice_inv.view, "接受挑战", fail_inter)
+        await press(alice_inv.view, "接受", fail_inter)
     finally:
         bank.withdraw_credits = real_withdraw
     assert any("扣款失败，押注已退还" in t for t in texts(fail_inter))
@@ -7931,7 +7950,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     inv = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = inv
-    t = asyncio.create_task(press(inv.view, "接受挑战", accept_inter))
+    t = asyncio.create_task(press(inv.view, "接受", accept_inter))
     await play_rounds(
         challenge_inter,
         accept_inter,
@@ -7963,7 +7982,7 @@ async def test_accept_invite_edit_failure_does_not_strand_match():
     bob_inv.edit = boom_edit
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = alice_inv
-    task = asyncio.create_task(press(alice_inv.view, "接受挑战", accept_inter))
+    task = asyncio.create_task(press(alice_inv.view, "接受", accept_inter))
     await play_rounds(
         challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
     )
@@ -7982,7 +8001,7 @@ async def test_accept_invite_edit_failure_does_not_strand_match():
     inv.edit = boom_edit
     bob_inter = FakeInteraction(members[BOB])
     bob_inter.message = inv
-    await press(inv.view, "接受挑战", bob_inter)
+    await press(inv.view, "接受", bob_inter)
     assert any("挑战已失效" in t for t in texts(bob_inter))
     assert (await state())["pending"] == {}
     assert not cog._lock(guild).locked()
@@ -8742,6 +8761,7 @@ TESTS = (
     test_challenge_and_accept_guards_during_match,
     test_challenge_twice_refused,
     test_throw_view_rejects_non_player,
+    test_picked_prompt_drops_button_row,
     test_open_creates_panel_and_refuses_while_unsettled,
     test_cog_load_sets_season_end_for_old_panel,
     test_ready_refresh_switches_panel_to_three_buttons,

@@ -281,10 +281,11 @@ class ThrowView(discord.ui.View):
         if not self.round.pick(self.player_id, choice):
             await interaction.response.send_message("你已经出过拳了。", ephemeral=True)
             return
-        for child in self.children:
-            child.disabled = True
+        # Keep nothing clickable on the picked prompt: re-rendering a fully
+        # disabled row is exactly what narrow-phone clients mis-measure into
+        # "…" truncation. The prompt ends as a single line of text.
         self.stop()
-        await interaction.response.edit_message(content=f"你选择了：{choice}", view=self)
+        await interaction.response.edit_message(content=f"你选择了：{choice}", view=None)
 
     @discord.ui.button(label="石头", style=discord.ButtonStyle.blurple, custom_id="rpsarena_rock")
     async def rock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -435,10 +436,13 @@ class RevengeResponseView(discord.ui.View):
     async def on_timeout(self) -> None:
         self.cog._discard_view(self)
         await self.cog._grey_dialog(self)
-def _lobby_link(guild_id: int, data: dict) -> discord.ui.Button:
+def _lobby_link(
+    guild_id: int, data: dict, *, row: Optional[int] = None
+) -> discord.ui.Button:
     return discord.ui.Button(
         label="返回大厅",
         url=f"https://discord.com/channels/{guild_id}/{data['channel_id']}/{data['message_id']}",
+        row=row,
     )
 
 
@@ -447,14 +451,16 @@ class InvitationView(discord.ui.View):
         super().__init__(timeout=wait + 5)
         self.cog = cog
         self.token = token
-        self.add_item(_lobby_link(guild_id, data))
+        # The link drops to its own row: with the two action buttons above it,
+        # the old single row no longer fits recent mobile button metrics.
+        self.add_item(_lobby_link(guild_id, data, row=1))
 
-    @discord.ui.button(label="接受挑战", style=discord.ButtonStyle.green)
+    @discord.ui.button(label="接受", style=discord.ButtonStyle.green)
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         await self.cog._accept(interaction, self.token)
 
-    @discord.ui.button(label="取消挑战", style=discord.ButtonStyle.gray)
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.gray)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         reply = await self.cog._cancel_pending(interaction.guild, interaction.user.id, self.token)
@@ -591,11 +597,11 @@ class HubHomeView(HubView):
 
 
 class HubProfileView(HubView):
-    @discord.ui.button(label="每日领取", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_claim")
+    @discord.ui.button(label="每日", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_claim")
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_claim(interaction, self)
 
-    @discord.ui.button(label="取消挑战", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_cancel")
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_cancel(interaction, self)
 
