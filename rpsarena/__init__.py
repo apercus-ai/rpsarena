@@ -5493,6 +5493,7 @@ class RPSArena(commands.Cog):
             "bonus_actual": actual,
             "bonus_taking": False,
             "bonus_taken": False,
+            "bonus_review": False,
             "loser_before": loser_balance,
             "pool_return": 0,
             "pool_returned": False,
@@ -5622,6 +5623,7 @@ class RPSArena(commands.Cog):
                 if not line.startswith("🔥")
                 and not line.startswith("💪")
                 and "彩头只付了" not in line
+                and "待管理员核对" not in line
             ]
             text = "\n".join(lines)
             if int(verdict.get("bonus_due") or 0) > 0 and not collected:
@@ -5737,13 +5739,18 @@ class RPSArena(commands.Cog):
                             verdict["bonus_taken"] = True
                             verdict["bonus_taking"] = False
                     else:
+                        # The withdrawal may have landed before the save failed,
+                        # and an external balance change hides which happened.
+                        # Keep the recorded bonus for payout and flag the
+                        # settlement instead of silently zeroing the money.
                         log.error(
                             "rpsarena: loser balance moved during the witch bonus "
-                            "(before %s, now %s); not paying it",
+                            "(before %s, now %s); keeping %s for review",
                             baseline,
                             now,
+                            actual,
                         )
-                        verdict["bonus_actual"] = 0
+                        verdict["bonus_review"] = True
                         verdict["bonus_taken"] = True
                         verdict["bonus_taking"] = False
                     if not await self._witch_persist(guild, record):
@@ -5766,13 +5773,18 @@ class RPSArena(commands.Cog):
                 lines = [
                     line
                     for line in text_now.split("\n")
-                    if "彩头只付了" not in line
+                    if "彩头只付了" not in line and "待管理员核对" not in line
                 ]
                 actual_now = int(verdict.get("bonus_actual") or 0)
                 if actual_now < due:
                     lines.append(
                         f"<@{int(verdict.get('loser') or 0)}> 余额不足，彩头只付了 "
                         f"{actual_now}/{due} {currency}。"
+                    )
+                if verdict.get("bonus_review"):
+                    lines.append(
+                        f"<@{int(verdict.get('loser') or 0)}> 的余额在结算时发生变动，"
+                        f"彩头 {actual_now} {currency} 已按已扣记录处理，待管理员核对。"
                     )
                 verdict["text"] = "\n".join(lines)
         if not verdict.get("paid"):

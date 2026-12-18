@@ -1843,6 +1843,7 @@ async def test_witch_safe_bite_keeps_public_card():
         ALICE, BOB, poison1=2, poison2=3, first=ALICE
     )
     inter = interaction(ALICE)
+    inter.message = card
     await base.press(card.view, "1", inter)
     assert not card.deleted
     assert field(card.embed, "轮到") == f"<@{BOB}>"
@@ -1850,6 +1851,7 @@ async def test_witch_safe_bite_keeps_public_card():
         entry.get("via") == "response_defer" and entry.get("thinking") is True
         for entry in inter.outbox
     )
+    assert any(entry.get("via") == "delete_original" for entry in inter.outbox)
 
 
 async def test_witch_recovery_does_not_return_already_paid_prize_to_pool():
@@ -1874,6 +1876,7 @@ async def test_witch_recovery_does_not_return_already_paid_prize_to_pool():
         assert await base.balance(BOB) == 940
         assert (await base.state())["pool"] == 10
         cog.cog_unload()
+        base.bot.__dict__.pop("_rpsarena_witch_pending_results", None)
         fresh = rpsarena.RPSArena(base.bot)
         base.patch_guild_lookup()
         try:
@@ -1886,6 +1889,48 @@ async def test_witch_recovery_does_not_return_already_paid_prize_to_pool():
         assert (await base.state())["witch_table"] == {}
     finally:
         await base.bank.set_max_balance(base.default_max_balance, guild)
+
+
+async def test_witch_recovery_keeps_bonus_when_loser_balance_changes():
+    await reset(balances={BOB: 900})
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_win_streak.set(3)
+    _, _, _table, card = await start_game(
+        ALICE, BOB, poison1=1, poison2=2, first=ALICE
+    )
+    original = cog._witch_persist
+
+    async def fail_after_bonus(guild_, table):
+        if (table.get("verdict") or {}).get("bonus_taken"):
+            return False
+        return await original(guild_, table)
+
+    cog._witch_persist = fail_after_bonus
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        cog._witch_persist = original
+    assert await base.balance(ALICE) == 920
+    assert await base.balance(BOB) == 850
+    assert (await base.state())["pool"] == 10
+    await base.bank.deposit_credits(members[ALICE], 10)
+    cog.cog_unload()
+    base.bot.__dict__.pop("_rpsarena_witch_pending_results", None)
+    fresh = rpsarena.RPSArena(base.bot)
+    base.patch_guild_lookup()
+    try:
+        await fresh.cog_load()
+    finally:
+        base.unpatch_guild_lookup()
+        fresh.cog_unload()
+    assert await base.balance(ALICE) == 930
+    assert await base.balance(BOB) == 970
+    assert (await base.state())["pool"] == 10
+    assert (await base.state())["witch_table"] == {}
+    description = card.embed.description or ""
+    assert "只付了 0/30" not in description
+    assert "30 credits" in description
+    assert "待管理员核对" in description
 
 
 async def test_witch_recovery_cap_preserves_collected_bonus():
@@ -1913,6 +1958,7 @@ async def test_witch_recovery_cap_preserves_collected_bonus():
         assert (await base.state())["pool"] == 10
         await base.bank.deposit_credits(members[BOB], 100)
         cog.cog_unload()
+        base.bot.__dict__.pop("_rpsarena_witch_pending_results", None)
         fresh = rpsarena.RPSArena(base.bot)
         base.patch_guild_lookup()
         try:
@@ -2136,6 +2182,7 @@ TESTS = (
     test_witch_cap_returns_prize_to_pool_and_updates_card,
     test_witch_safe_bite_keeps_public_card,
     test_witch_recovery_does_not_return_already_paid_prize_to_pool,
+    test_witch_recovery_keeps_bonus_when_loser_balance_changes,
     test_witch_recovery_cap_preserves_collected_bonus,
     test_witch_bonus_text_updates_when_late_balance_covers_shortfall,
     test_witch_refund_retry_clears_pending_notice,

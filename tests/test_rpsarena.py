@@ -183,6 +183,8 @@ class FakeResponse:
     def __init__(self, outbox):
         self.outbox = outbox
         self._done = False
+        self.deferred = False
+        self.thinking = None
 
     def is_done(self):
         return self._done
@@ -202,6 +204,8 @@ class FakeResponse:
 
     async def defer(self, *, ephemeral=False, thinking=False):
         self._done = True
+        self.deferred = True
+        self.thinking = thinking
         self.outbox.append(
             {
                 "via": "response_defer",
@@ -297,6 +301,14 @@ class FakeInteraction:
         return FakeMessage(0)
 
     async def delete_original_response(self):
+        # A component defer without thinking is a message update whose original
+        # response is the public message itself; deleting it removes that card.
+        if (
+            self.response.deferred
+            and self.response.thinking is False
+            and self.message is not None
+        ):
+            await self.message.delete()
         self.outbox.append(
             {
                 "via": "delete_original",
