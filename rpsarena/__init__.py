@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 import discord
 from discord import app_commands
-from redbot.core import Config, bank, checks, commands
+from redbot.core import Config, bank, checks, commands, errors
 from redbot.core.bot import Red
 
 log = logging.getLogger("red.rpsarena")
@@ -72,9 +72,14 @@ BRIDGE_SPLITS = {
 
 WITCH_PLAYERS = 2
 WITCH_PEACHES = 9
+WITCH_STAKE = 50
+WITCH_FEE_PERCENT = 10
+WITCH_STREAK_MIN = 3
+WITCH_STREAK_UNIT = 10
 WITCH_WAIT = 300
-WITCH_POISON_TIMEOUT = 30.0
-WITCH_TURN_TIMEOUT = 30.0
+WITCH_POISON_TIMEOUT = 60.0
+WITCH_TURN_TIMEOUT = 60.0
+WITCH_HINT_TTL = 8
 
 
 def _decide(a: str, b: str) -> str:
@@ -471,9 +476,9 @@ class GameMenuView(discord.ui.View):
             discord.SelectOption(label="断桥离桌", value="bridge_leave"),
             discord.SelectOption(label="断桥开始", value="bridge_start"),
             discord.SelectOption(label="断桥取消", value="bridge_cancel"),
-            discord.SelectOption(label="一桃设宴", value="witch_open"),
-            discord.SelectOption(label="一桃赴宴", value="witch_join"),
-            discord.SelectOption(label="一桃撤宴", value="witch_cancel"),
+            discord.SelectOption(label="二桃设宴", value="witch_open"),
+            discord.SelectOption(label="二桃赴宴", value="witch_join"),
+            discord.SelectOption(label="二桃撤宴", value="witch_cancel"),
         ],
     )
     async def choose(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
@@ -579,7 +584,7 @@ class HubGamesView(HubView):
     async def bridge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_page(interaction, self, "bridge")
 
-    @discord.ui.button(label="一桃", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_witch")
+    @discord.ui.button(label="二桃", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_witch")
     async def witch(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_page(interaction, self, "witch")
 
@@ -645,9 +650,19 @@ class HubWitchView(HubView):
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_witch_action(interaction, self, "cancel")
 
+    @discord.ui.button(label="二桃榜", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_witch_rank")
+    async def leaderboard(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "witch_leaderboard")
+
     @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_witch")
     async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_page(interaction, self, "games")
+
+
+class HubWitchLeaderboardView(HubView):
+    @discord.ui.button(label="返回", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_back_witch_rank")
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._hub_page(interaction, self, "witch")
 
 
 class RPSArena(commands.Cog):
@@ -673,7 +688,17 @@ class RPSArena(commands.Cog):
             message_ttl=DEFAULT_TTL,
         )
         self.config.register_member(
-            rating=START_RATING, wins=0, losses=0, season=0, claim_day=0, games=0
+            rating=START_RATING,
+            wins=0,
+            losses=0,
+            season=0,
+            claim_day=0,
+            games=0,
+            witch_wins=0,
+            witch_losses=0,
+            witch_win_streak=0,
+            witch_loss_streak=0,
+            witch_best_win_streak=0,
         )
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
@@ -1100,15 +1125,23 @@ class RPSArena(commands.Cog):
             if self._ttl_tasks.get(message.id) is asyncio.current_task():
                 self._ttl_tasks.pop(message.id, None)
 
-    async def _ttl_ephemeral(self, interaction: discord.Interaction, handle=None) -> None:
+    async def _ttl_ephemeral(
+        self,
+        interaction: discord.Interaction,
+        handle=None,
+        *,
+        ttl: Optional[int] = None,
+    ) -> None:
         """Delete an ephemeral message after the TTL. Ephemeral cleanup rides the
-        interaction webhook, so it stops working once the token expires; a miss is fine."""
+        interaction webhook, so it stops working once the token expires; a miss is fine.
+        A caller may pass a shorter ttl; the guild's 0 (disabled) setting still wins."""
         guild = getattr(interaction, "guild", None)
-        ttl = await self._guild_ttl(guild)
-        if ttl <= 0:
+        configured = await self._guild_ttl(guild)
+        if configured <= 0:
             return
+        delay = configured if ttl is None else min(configured, int(ttl))
         task = asyncio.create_task(
-            self._ttl_ephemeral_sweep(interaction, handle, ttl)
+            self._ttl_ephemeral_sweep(interaction, handle, delay)
         )
         self._ttl_followups.add(task)
         task.add_done_callback(self._ttl_followups.discard)
@@ -1146,7 +1179,12 @@ class RPSArena(commands.Cog):
         return guild.get_channel(int(data.get("channel_id") or 0))
 
     async def _reply(
-        self, interaction: discord.Interaction, text: str, *, edit_original: bool = False
+        self,
+        interaction: discord.Interaction,
+        text: str,
+        *,
+        edit_original: bool = False,
+        ttl: Optional[int] = None,
     ) -> None:
         if interaction.response.is_done():
             if edit_original:
@@ -1157,7 +1195,7 @@ class RPSArena(commands.Cog):
         else:
             await interaction.response.send_message(text, ephemeral=True)
             handle = None
-        await self._ttl_ephemeral(interaction, handle)
+        await self._ttl_ephemeral(interaction, handle, ttl=ttl)
 
     async def _embed(self, guild: discord.Guild, data: dict) -> discord.Embed:
         currency = await bank.get_currency_name(guild)
@@ -2003,17 +2041,23 @@ class RPSArena(commands.Cog):
             view = HubBridgeView(self, user_id, panel_id)
         elif page == "witch":
             embed = _hub_embed(
-                "两人一桌，9 颗编号桃子；各自私密下毒，轮流吃桃，"
-                "吃到毒桃的人输；不押桃贝，不计积分。",
-                "黑暗决斗 · 一桃杀三士",
+                f"两人一桌，每人押 {WITCH_STAKE} 桃贝；9 颗编号桃子；各自私密下毒，"
+                "轮流吃桃，吃到毒桃的人输；赢家拿 90，10 进奖池。",
+                "黑暗决斗 · 二桃杀三士",
             )
             view = HubWitchView(self, user_id, panel_id)
+        elif page == "witch_leaderboard":
+            embed = _hub_embed(
+                await self._witch_leaderboard_text(interaction.guild, user_id),
+                "黑暗决斗 · 二桃杀三士榜",
+            )
+            view = HubWitchLeaderboardView(self, user_id, panel_id)
         else:
             embed = _hub_embed(
                 "选择要前往的入口：\n"
                 "个人：赛季战绩与每日救济金\n"
                 "排行榜：本赛季积分排名\n"
-                "游戏：猜拳、断桥与一桃杀三士"
+                "游戏：猜拳、断桥与二桃杀三士"
             )
             view = HubHomeView(self, user_id, panel_id)
         await self._hub_show(interaction, old_view, embed, view)
@@ -2606,6 +2650,38 @@ class RPSArena(commands.Cog):
             lines.append("你还没有战绩")
         else:
             lines.append(f"你的排名：{_rank_line(own + 1, *rows[own])}")
+        lines.append("")
+        lines.append(await self._witch_leaderboard_text(guild, user_id))
+        return "\n".join(lines)
+
+    async def _witch_leaderboard_text(
+        self, guild: discord.Guild, user_id: int
+    ) -> str:
+        members = await self.config.all_members(guild)
+        rows = witch.leaderboard_rows(members)
+        lines = ["二桃杀三士榜（按胜场）"]
+
+        def rank_line(position: int, row: dict) -> str:
+            streak = (
+                f"{row['win_streak']} 连胜"
+                if row["win_streak"] > 0
+                else f"{row['loss_streak']} 连败"
+            )
+            return (
+                f"{position}. <@{row['id']}> — {row['wins']} 胜 {row['losses']} 负"
+                f"（{row['rate']}%）· 当前 {streak} · 最高 {row['best']} 连胜"
+            )
+
+        for index, row in enumerate(rows[:10]):
+            lines.append(rank_line(index + 1, row))
+        own = next(
+            (index for index, row in enumerate(rows) if row["id"] == int(user_id)),
+            None,
+        )
+        if own is None:
+            lines.append("你还没有二桃战绩")
+        else:
+            lines.append("你的排名：" + rank_line(own + 1, rows[own]))
         return "\n".join(lines)
 
     async def _on_leaderboard(
@@ -5024,12 +5100,12 @@ class RPSArena(commands.Cog):
             )
 
     # ------------------------------------------------------------------
-    # 一桃杀三士
+    # 二桃杀三士
     # ------------------------------------------------------------------
 
     @staticmethod
     def _witch_stored(record: dict) -> dict:
-        """The part of a table safe to persist: no poisons and no eaten peaches."""
+        """The part of a table safe to persist: no live poisons or hidden peaches."""
         keys = (
             "token",
             "host_id",
@@ -5039,8 +5115,27 @@ class RPSArena(commands.Cog):
             "message_id",
             "created_at",
             "expires_at",
+            "stake",
+            "before",
+            "taking",
+            "charged",
+            "refunding",
+            "refund_before",
+            "base_text",
+            "text",
+            "verdict",
         )
-        return {key: record.get(key) for key in keys}
+        if record.get("state") == "finished":
+            keys += ("eaten", "reveal")
+        stored = {}
+        for key in keys:
+            value = record.get(key)
+            if isinstance(value, list):
+                value = list(value)
+            elif isinstance(value, dict):
+                value = dict(value)
+            stored[key] = value
+        return stored
 
     async def _witch_persist(self, guild: discord.Guild, table: dict) -> bool:
         try:
@@ -5071,6 +5166,753 @@ class RPSArena(commands.Cog):
                 "rpsarena: could not clear the witch table in guild %s", guild.id
             )
             return False
+
+    async def _witch_charge_seat_locked(
+        self, guild: discord.Guild, table: dict, index: int, user_id: int
+    ) -> str:
+        """Withdraw one seat's stake with an intent saved first.
+
+        Returns "" on success, "store" when the intent could not be saved before
+        any money moved, or "bank" when the withdrawal failed.
+        """
+        stake = int(table.get("stake") or WITCH_STAKE)
+        for key in ("before", "taking", "charged", "refunding"):
+            values = list(table.get(key) or [])
+            while len(values) <= index:
+                values.append(0 if key == "before" else False)
+            table[key] = values
+        try:
+            before = int(await bank.get_balance(_bank_member(guild, user_id)))
+        except Exception:
+            log.exception("rpsarena: could not read the balance for %s", user_id)
+            return "bank"
+        table["before"][index] = before
+        table["taking"][index] = True
+        table["charged"][index] = False
+        table["refunding"][index] = False
+        if not await self._witch_persist(guild, table):
+            table["taking"][index] = False
+            return "store"
+        try:
+            await bank.withdraw_credits(_bank_member(guild, user_id), stake)
+        except Exception:
+            log.exception("rpsarena: could not charge the witch stake for %s", user_id)
+            # Keep the intent: the bank may have moved the money before raising.
+            # The abort/refund path reconciles it against the saved balance.
+            await self._witch_persist(guild, table)
+            return "bank"
+        table["charged"][index] = True
+        table["taking"][index] = False
+        if not await self._witch_persist(guild, table):
+            log.warning(
+                "rpsarena: could not save the witch charge outcome in guild %s",
+                guild.id,
+            )
+        return ""
+
+    async def _witch_refund_locked(
+        self, guild: discord.Guild, record: dict, only=None
+    ) -> bool:
+        """Refund the selected seats whose stake was taken, clearing their flags.
+
+        The caller holds the guild lock. A refund is only attempted after its
+        ``refunding`` flag is saved, so a crash can never pay the stake twice.
+        Returns False while any refund or save is still owed.
+        """
+        uid = str(record.get("token") or "")
+        try:
+            stored = await self.config.guild(guild).witch_table()
+        except Exception:
+            log.exception("rpsarena: could not read the witch refund state")
+            return False
+        current = (
+            dict(stored)
+            if str((stored or {}).get("token") or "") == uid
+            else dict(record)
+        )
+        stake = int(current.get("stake") or WITCH_STAKE)
+        players = [
+            int(player_id or 0)
+            for player_id in (current.get("players") or record.get("players") or [])
+        ]
+        count = len(players)
+        charged = [bool(flag) for flag in (current.get("charged") or [])][:count]
+        charged += [False] * (count - len(charged))
+        taking = [bool(flag) for flag in (current.get("taking") or [])][:count]
+        taking += [False] * (count - len(taking))
+        refunding = [bool(flag) for flag in (current.get("refunding") or [])][:count]
+        refunding += [False] * (count - len(refunding))
+        before = list(current.get("before") or [])
+        refund_before = list(current.get("refund_before") or [])
+        refund_before += [None] * (count - len(refund_before))
+        selected = (
+            range(count)
+            if only is None
+            else [index for index in only if 0 <= index < count]
+        )
+
+        def sync() -> None:
+            record["charged"] = list(charged)
+            record["taking"] = list(taking)
+            record["refunding"] = list(refunding)
+            record["refund_before"] = list(refund_before)
+
+        def clear(index: int) -> None:
+            charged[index] = False
+            taking[index] = False
+            refunding[index] = False
+            refund_before[index] = None
+
+        async def save() -> bool:
+            nonlocal current
+            current = {
+                **current,
+                "charged": charged,
+                "taking": taking,
+                "refunding": refunding,
+                "refund_before": refund_before,
+            }
+            sync()
+            try:
+                await self.config.guild(guild).witch_table.set(
+                    self._witch_stored(current)
+                )
+                return True
+            except Exception:
+                log.exception(
+                    "rpsarena: could not save the witch refund state in guild %s",
+                    guild.id,
+                )
+                return False
+
+        settled = True
+        for index in selected:
+            player_id = players[index]
+            if not player_id or not (charged[index] or taking[index]):
+                continue
+            member = _bank_member(guild, player_id)
+            start = (
+                int(before[index])
+                if index < len(before) and before[index] is not None
+                else None
+            )
+            if refunding[index]:
+                try:
+                    now = int(await bank.get_balance(member))
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not read the refund balance for %s",
+                        player_id,
+                    )
+                    settled = False
+                    continue
+                baseline = refund_before[index]
+                if baseline is not None:
+                    baseline = int(baseline)
+                    if now == baseline + stake:
+                        clear(index)
+                        if not await save():
+                            return False
+                        continue
+                    if now != baseline:
+                        log.error(
+                            "rpsarena: balance of %s in guild %s moved while the "
+                            "witch refund was pending; keeping it owed",
+                            player_id,
+                            guild.id,
+                        )
+                        settled = False
+                        continue
+                elif start is not None and now == start - stake:
+                    pass  # legacy record: the stake is still out
+                elif start is not None and now == start:
+                    clear(index)
+                    if not await save():
+                        return False
+                    continue
+                else:
+                    log.error(
+                        "rpsarena: balance of %s in guild %s moved while the witch "
+                        "refund was pending; keeping it owed",
+                        player_id,
+                        guild.id,
+                    )
+                    settled = False
+                    continue
+            elif not charged[index]:
+                try:
+                    now = int(await bank.get_balance(member))
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not read the intent balance for %s",
+                        player_id,
+                    )
+                    settled = False
+                    continue
+                if start is not None and now == start - stake:
+                    charged[index] = True
+                elif start is not None and now == start:
+                    taking[index] = False
+                    if not await save():
+                        return False
+                    continue
+                else:
+                    log.error(
+                        "rpsarena: intent of %s in guild %s is unresolved (stake %s, "
+                        "before %s, now %s); keeping it owed",
+                        player_id,
+                        guild.id,
+                        stake,
+                        start,
+                        now,
+                    )
+                    settled = False
+                    continue
+            try:
+                baseline = int(await bank.get_balance(member))
+            except Exception:
+                log.exception(
+                    "rpsarena: could not read the refund baseline for %s",
+                    player_id,
+                )
+                settled = False
+                continue
+            refund_before[index] = baseline
+            refunding[index] = True
+            if not await save():
+                refunding[index] = False
+                refund_before[index] = None
+                return False
+            try:
+                await bank.deposit_credits(member, stake)
+            except Exception:
+                log.exception(
+                    "rpsarena: could not refund %s in guild %s",
+                    player_id,
+                    guild.id,
+                )
+                settled = False
+                continue
+            clear(index)
+            if not await save():
+                return False
+        return settled
+
+    async def _witch_verdict_locked(
+        self,
+        guild: discord.Guild,
+        table: dict,
+        loser: int,
+        number: int,
+        *,
+        timeout: bool,
+    ) -> dict:
+        """Build the base settlement a finished witch table owes."""
+        players = [int(player_id or 0) for player_id in (table.get("players") or [])]
+        winner = witch.winner_of(players, loser)
+        stake = int(table.get("stake") or WITCH_STAKE)
+        prize, fee = witch.pot_split(stake, len(players))
+        currency = await bank.get_currency_name(guild)
+        reveal = witch.poison_reveal(table.get("poisons") or {}, players)
+        eaten = list(table.get("eaten") or [])
+        prefix = (
+            f"时间到，{number} 号桃被塞进了 <@{loser}> 的嘴里。\n"
+            if timeout
+            else ""
+        )
+        winner_data = await self.config.member_from_ids(guild.id, winner).all()
+        loser_data = await self.config.member_from_ids(guild.id, loser).all()
+        loser_win_streak = int(loser_data.get("witch_win_streak") or 0)
+        winner_loss_streak = int(winner_data.get("witch_loss_streak") or 0)
+        ended, comeback = witch.streak_bonus(loser_win_streak, winner_loss_streak)
+        due = ended + comeback
+        loser_balance = int(await bank.get_balance(_bank_member(guild, loser)))
+        actual = min(due, max(0, loser_balance))
+        w_win, w_loss, w_best = witch.next_streak(
+            int(winner_data.get("witch_win_streak") or 0),
+            int(winner_data.get("witch_loss_streak") or 0),
+            int(winner_data.get("witch_best_win_streak") or 0),
+            True,
+        )
+        l_win, l_loss, l_best = witch.next_streak(
+            int(loser_data.get("witch_win_streak") or 0),
+            int(loser_data.get("witch_loss_streak") or 0),
+            int(loser_data.get("witch_best_win_streak") or 0),
+            False,
+        )
+        stats = {
+            str(winner): {
+                "wins": int(winner_data.get("witch_wins") or 0) + 1,
+                "losses": int(winner_data.get("witch_losses") or 0),
+                "win_streak": w_win,
+                "loss_streak": w_loss,
+                "best_win_streak": w_best,
+            },
+            str(loser): {
+                "wins": int(loser_data.get("witch_wins") or 0),
+                "losses": int(loser_data.get("witch_losses") or 0) + 1,
+                "win_streak": l_win,
+                "loss_streak": l_loss,
+                "best_win_streak": l_best,
+            },
+        }
+        text = (
+            f"{prefix}毒桃宴散场 · 胜者 <@{winner}> ／ 中毒者 <@{loser}> · 请自罚一杯。\n"
+            f"胜者获得 {prize} {currency}，{fee} {currency} 进入奖池。"
+        )
+        if ended:
+            text += (
+                f"\n🔥 <@{winner}> 终结了 <@{loser}> 的 {loser_win_streak} 连胜，"
+                f"<@{loser}> 自掏 {ended} {currency}。"
+            )
+        if comeback:
+            text += (
+                f"\n💪 <@{winner}> 结束 {winner_loss_streak} 连败，"
+                f"从 <@{loser}> 手里抢到 {comeback} {currency}。"
+            )
+        if actual < due:
+            text += f"\n<@{loser}> 余额不足，彩头只付了 {actual}/{due} {currency}。"
+        return {
+            "winner": winner,
+            "loser": loser,
+            "prize": prize,
+            "fee": fee,
+            "committed": False,
+            "paying": False,
+            "paid": False,
+            "winner_before": 0,
+            "unpaid": False,
+            "text": text,
+            "eaten": eaten,
+            "reveal": reveal,
+            "loser_win_streak": loser_win_streak,
+            "winner_loss_streak": winner_loss_streak,
+            "bonus_end": ended,
+            "bonus_comeback": comeback,
+            "bonus_due": due,
+            "bonus_actual": actual,
+            "bonus_taking": False,
+            "bonus_taken": False,
+            "bonus_review": False,
+            "bonus_capped": False,
+            "loser_before": loser_balance,
+            "pool_return": 0,
+            "pool_returned": False,
+            "stats": stats,
+        }
+
+    async def _witch_settle_locked(
+        self, guild: discord.Guild, record: dict
+    ) -> bool:
+        """Commit the pool fee, write stats, move the bonus and pay the winner once."""
+        verdict = record.get("verdict") or {}
+        if not verdict:
+            return True
+        cfg = self.config.guild(guild)
+        for member_id, row in (verdict.get("stats") or {}).items():
+            member_cfg = self.config.member_from_ids(guild.id, int(member_id))
+            try:
+                await member_cfg.witch_wins.set(int(row.get("wins") or 0))
+                await member_cfg.witch_losses.set(int(row.get("losses") or 0))
+                await member_cfg.witch_win_streak.set(
+                    int(row.get("win_streak") or 0)
+                )
+                await member_cfg.witch_loss_streak.set(
+                    int(row.get("loss_streak") or 0)
+                )
+                await member_cfg.witch_best_win_streak.set(
+                    int(row.get("best_win_streak") or 0)
+                )
+            except Exception:
+                log.exception(
+                    "rpsarena: could not save the witch stats for %s in guild %s",
+                    member_id,
+                    guild.id,
+                )
+                return False
+        async def advance_pool(extra: int, flags: dict) -> bool:
+            try:
+                fresh = await cfg.all()
+            except Exception:
+                log.exception(
+                    "rpsarena: could not read the guild before witch settlement"
+                )
+                return False
+            expected = int(fresh.get("pool") or 0) + int(extra)
+            next_verdict = {**verdict, **flags}
+            try:
+                await cfg.set(
+                    {
+                        **fresh,
+                        "pool": expected,
+                        "witch_table": self._witch_stored(
+                            {**record, "verdict": next_verdict}
+                        ),
+                    }
+                )
+            except Exception:
+                log.exception(
+                    "rpsarena: could not commit the witch pool in guild %s", guild.id
+                )
+                # The JSON driver changes its in-memory tree before saving, so a
+                # failed set may already be visible; read it back before retrying.
+                try:
+                    after = await cfg.all()
+                except Exception:
+                    return False
+                stored = after.get("witch_table") or {}
+                stored_verdict = stored.get("verdict") or {}
+                if (
+                    int(after.get("pool") or 0) == expected
+                    and str(stored.get("token") or "")
+                    == str(record.get("token") or "")
+                    and all(stored_verdict.get(key) == value for key, value in flags.items())
+                ):
+                    verdict.update(flags)
+                    record["verdict"] = verdict
+                    return True
+                return False
+            verdict.update(flags)
+            record["verdict"] = verdict
+            return True
+
+        winner = int(verdict.get("winner") or 0)
+        prize = int(verdict.get("prize") or 0)
+        winner_member = _bank_member(guild, winner)
+        try:
+            winner_balance = int(await bank.get_balance(winner_member))
+            max_balance = await bank.get_max_balance(guild)
+            currency = await bank.get_currency_name(guild)
+        except Exception:
+            log.exception("rpsarena: could not read the witch payout capacity")
+            return False
+        capacity = None
+        if max_balance:
+            capacity = max(0, int(max_balance) - winner_balance)
+
+        def bonus_available(amount: int, balance: int) -> int:
+            available = min(amount, max(0, balance))
+            if capacity is not None:
+                room = max(0, capacity - prize)
+                if room < available:
+                    verdict["bonus_capped"] = True
+                available = min(available, room)
+            return available
+
+        def return_capped_prize(collected: int) -> None:
+            verdict["pool_return"] = prize + collected
+            verdict["bonus_actual"] = 0
+            verdict["bonus_taken"] = True
+            verdict["bonus_taking"] = False
+            verdict["paid"] = True
+            verdict["unpaid"] = True
+            if "已退回奖池" in str(verdict.get("text") or ""):
+                return
+            fee = int(verdict.get("fee") or 0)
+            old_line = f"胜者获得 {prize} {currency}，{fee} {currency} 进入奖池。"
+            if collected:
+                new_line = (
+                    f"赢家余额达到上限，{prize} {currency} 和已扣彩头 "
+                    f"{collected} {currency} 已退回奖池，{fee} {currency} 进入奖池。"
+                )
+            else:
+                new_line = (
+                    f"赢家余额达到上限，{prize} {currency} 已退回奖池，"
+                    f"{fee} {currency} 进入奖池。"
+                )
+            text = str(verdict.get("text") or "")
+            if old_line in text:
+                text = text.replace(old_line, new_line)
+            else:
+                text += (
+                    f"\n赢家余额达到上限，{prize + collected} {currency} 已退回奖池。"
+                )
+            lines = [
+                line
+                for line in text.split("\n")
+                if not line.startswith("🔥")
+                and not line.startswith("💪")
+                and "彩头只付了" not in line
+                and "待管理员核对" not in line
+            ]
+            text = "\n".join(lines)
+            if int(verdict.get("bonus_due") or 0) > 0 and not collected:
+                text += "\n赢家余额达到上限，本局彩头未收取。"
+            verdict["text"] = text
+
+        # Only a fresh settlement checks the cap here. An in-flight payout or
+        # bonus must be reconciled first so a prize that already landed is not
+        # counted as returned to the pool.
+        if (
+            not verdict.get("paid")
+            and not verdict.get("paying")
+            and not verdict.get("bonus_taking")
+            and capacity is not None
+            and capacity < prize
+        ):
+            collected = (
+                int(verdict.get("bonus_actual") or 0)
+                if verdict.get("bonus_taken")
+                else 0
+            )
+            return_capped_prize(collected)
+        pool_return = int(verdict.get("pool_return") or 0)
+        if not verdict.get("committed"):
+            flags = {"committed": True}
+            extra = int(verdict.get("fee") or 0)
+            if pool_return > 0 and not verdict.get("pool_returned"):
+                flags["pool_returned"] = True
+                extra += pool_return
+            if not await advance_pool(extra, flags):
+                return False
+        elif pool_return > 0 and not verdict.get("pool_returned"):
+            if not await advance_pool(pool_return, {"pool_returned": True}):
+                return False
+        due = int(verdict.get("bonus_due") or 0)
+        if due > 0 and not verdict.get("bonus_taken"):
+            member = _bank_member(guild, int(verdict["loser"]))
+            if not verdict.get("bonus_taking"):
+                # First attempt: compute the bonus from the balance at settlement
+                # time, snapshot it and withdraw directly. Comparing to the pre-card
+                # balance could mistake someone else's transfer for our withdrawal.
+                try:
+                    now = int(await bank.get_balance(member))
+                except Exception:
+                    log.exception("rpsarena: could not read the witch loser balance")
+                    return False
+                available = bonus_available(due, now)
+                verdict["bonus_actual"] = available
+                if available <= 0:
+                    verdict["bonus_taken"] = True
+                    if not await self._witch_persist(guild, record):
+                        verdict["bonus_taken"] = False
+                        return False
+                else:
+                    verdict["bonus_before"] = now
+                    verdict["bonus_taking"] = True
+                    if not await self._witch_persist(guild, record):
+                        verdict["bonus_taking"] = False
+                        return False
+                    try:
+                        await bank.withdraw_credits(member, available)
+                    except Exception:
+                        log.exception(
+                            "rpsarena: could not withdraw the witch streak bonus"
+                        )
+                        return False  # the saved intent lets a retry reconcile
+                    verdict["bonus_taken"] = True
+                    verdict["bonus_taking"] = False
+                    if not await self._witch_persist(guild, record):
+                        return False
+            else:
+                actual = int(verdict.get("bonus_actual") or 0)
+                if actual <= 0:
+                    verdict["bonus_taken"] = True
+                    verdict["bonus_taking"] = False
+                    if not await self._witch_persist(guild, record):
+                        return False
+                else:
+                    baseline = verdict.get("bonus_before")
+                    if baseline is None:
+                        baseline = verdict.get("loser_before")
+                    baseline = int(baseline or 0)
+                    try:
+                        now = int(await bank.get_balance(member))
+                    except Exception:
+                        log.exception(
+                            "rpsarena: could not re-read the witch loser balance"
+                        )
+                        return False
+                    if now == baseline - actual:
+                        verdict["bonus_taken"] = True
+                        verdict["bonus_taking"] = False
+                    elif now == baseline:
+                        available = bonus_available(actual, now)
+                        if available <= 0:
+                            verdict["bonus_actual"] = 0
+                            verdict["bonus_taken"] = True
+                            verdict["bonus_taking"] = False
+                        else:
+                            try:
+                                await bank.withdraw_credits(member, available)
+                            except Exception:
+                                log.exception(
+                                    "rpsarena: could not withdraw the witch "
+                                    "streak bonus"
+                                )
+                                return False
+                            verdict["bonus_actual"] = available
+                            verdict["bonus_taken"] = True
+                            verdict["bonus_taking"] = False
+                    else:
+                        # The withdrawal may have landed before the save failed,
+                        # and an external balance change hides which happened.
+                        # Keep the recorded bonus for payout and flag the
+                        # settlement instead of silently zeroing the money.
+                        log.error(
+                            "rpsarena: loser balance moved during the witch bonus "
+                            "(before %s, now %s); keeping %s for review",
+                            baseline,
+                            now,
+                            actual,
+                        )
+                        verdict["bonus_review"] = True
+                        verdict["bonus_taken"] = True
+                        verdict["bonus_taking"] = False
+                    if not await self._witch_persist(guild, record):
+                        return False
+        if (
+            not verdict.get("paid")
+            and not verdict.get("paying")
+            and capacity is not None
+            and capacity < prize
+        ):
+            collected = (
+                int(verdict.get("bonus_actual") or 0)
+                if verdict.get("bonus_taken")
+                else 0
+            )
+            return_capped_prize(collected)
+        if due > 0:
+            text_now = str(verdict.get("text") or "")
+            if "彩头未收取" not in text_now and "已退回奖池" not in text_now:
+                lines = [
+                    line
+                    for line in text_now.split("\n")
+                    if "彩头只付了" not in line and "待管理员核对" not in line
+                ]
+                actual_now = int(verdict.get("bonus_actual") or 0)
+                if actual_now < due:
+                    if verdict.get("bonus_capped"):
+                        lines.append(
+                            f"赢家余额上限，彩头只付了 "
+                            f"{actual_now}/{due} {currency}。"
+                        )
+                    else:
+                        lines.append(
+                            f"<@{int(verdict.get('loser') or 0)}> 余额不足，彩头只付了 "
+                            f"{actual_now}/{due} {currency}。"
+                        )
+                if verdict.get("bonus_review"):
+                    lines.append(
+                        f"<@{int(verdict.get('loser') or 0)}> 的余额在结算时发生变动，"
+                        f"彩头 {actual_now} {currency} 已按已扣记录处理，待管理员核对。"
+                    )
+                verdict["text"] = "\n".join(lines)
+        if not verdict.get("paid"):
+            winner = int(verdict.get("winner") or 0)
+            amount = int(verdict.get("prize") or 0) + int(
+                verdict.get("bonus_actual") or 0
+            )
+            member = _bank_member(guild, winner)
+            if not verdict.get("paying"):
+                # First attempt: pay directly. Only a retry compares balances.
+                try:
+                    verdict["winner_before"] = int(await bank.get_balance(member))
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not read the witch winner balance for %s",
+                        winner,
+                    )
+                    return False
+                verdict["paying"] = True
+                if not await self._witch_persist(guild, record):
+                    verdict["paying"] = False
+                    return False
+                try:
+                    await bank.deposit_credits(member, amount)
+                except errors.BalanceTooHigh:
+                    log.error(
+                        "rpsarena: winner %s in guild %s hit the balance cap; "
+                        "returning %s to the pool",
+                        winner,
+                        guild.id,
+                        amount,
+                    )
+                    verdict["pool_return"] = int(verdict.get("pool_return") or 0) + amount
+                    verdict["pool_returned"] = False
+                    verdict["paid"] = True
+                    verdict["unpaid"] = True
+                    verdict["text"] = (
+                        str(verdict.get("text") or "")
+                        + f"\n赢家余额达到上限，{amount} {currency} 已退回奖池。"
+                    )
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not pay %s in guild %s", winner, guild.id
+                    )
+                    try:
+                        now = int(await bank.get_balance(member))
+                    except Exception:
+                        return False
+                    if now != int(verdict.get("winner_before") or 0) + amount:
+                        return False
+                verdict["paid"] = True
+            else:
+                try:
+                    now = int(await bank.get_balance(member))
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not re-read the witch winner balance for %s",
+                        winner,
+                    )
+                    return False
+                before = int(verdict.get("winner_before") or 0)
+                if now == before + amount:
+                    verdict["paid"] = True
+                elif now == before:
+                    try:
+                        await bank.deposit_credits(member, amount)
+                    except errors.BalanceTooHigh:
+                        log.error(
+                            "rpsarena: winner %s in guild %s hit the balance cap; "
+                            "returning %s to the pool",
+                            winner,
+                            guild.id,
+                            amount,
+                        )
+                        verdict["pool_return"] = (
+                            int(verdict.get("pool_return") or 0) + amount
+                        )
+                        verdict["pool_returned"] = False
+                        verdict["paid"] = True
+                        verdict["unpaid"] = True
+                        verdict["text"] = (
+                            str(verdict.get("text") or "")
+                            + f"\n赢家余额达到上限，{amount} {currency} 已退回奖池。"
+                        )
+                    except Exception:
+                        log.exception(
+                            "rpsarena: could not pay %s in guild %s",
+                            winner,
+                            guild.id,
+                        )
+                        return False
+                    verdict["paid"] = True
+                else:
+                    log.error(
+                        "rpsarena: balance of %s in guild %s moved while the witch "
+                        "prize was pending; not paying",
+                        winner,
+                        guild.id,
+                    )
+                    verdict["paid"] = True
+                    verdict["unpaid"] = True
+                    verdict["text"] = (
+                        str(verdict.get("text") or "")
+                        + "\n奖励发放失败，请联系管理员。"
+                    )
+            if not await self._witch_persist(guild, record):
+                return False
+        if int(verdict.get("pool_return") or 0) > 0 and not verdict.get(
+            "pool_returned"
+        ):
+            if not await advance_pool(
+                int(verdict["pool_return"]), {"pool_returned": True}
+            ):
+                return False
+        record["text"] = str(verdict.get("text") or record.get("text") or "")
+        return True
 
     async def _witch_retire_stored_card(
         self, guild: discord.Guild, record: dict, text: str = "毒桃宴已取消。"
@@ -5113,8 +5955,9 @@ class RPSArena(commands.Cog):
             return True
         canceled = {**record, "state": "cancelled"}
         try:
+            currency = await bank.get_currency_name(guild)
             await message.edit(
-                embed=witch.table_embed(canceled, text), view=None
+                embed=witch.table_embed(canceled, text, currency), view=None
             )
         except discord.NotFound:
             return True
@@ -5131,7 +5974,15 @@ class RPSArena(commands.Cog):
     ) -> bool:
         """Publish a decided result, replacing the card if it was deleted."""
         final = pending.get("final") or {}
-        text = str(pending.get("text") or "")
+        if not await self._witch_settle_locked(guild, final):
+            return False
+        text = str(final.get("verdict", {}).get("text") or pending.get("text") or "")
+        pending["text"] = text
+        try:
+            currency = await bank.get_currency_name(guild)
+        except Exception:
+            log.exception("rpsarena: could not read the currency name")
+            return False
         view = pending.get("view")
         if view is None or view.is_finished():
             players = final.get("players") or []
@@ -5166,7 +6017,9 @@ class RPSArena(commands.Cog):
                 return False
         if message is not None:
             try:
-                await message.edit(embed=witch.table_embed(final, text), view=view)
+                await message.edit(
+                    embed=witch.table_embed(final, text, currency), view=view
+                )
             except (discord.NotFound, KeyError):
                 message = None
             except Exception:
@@ -5182,7 +6035,7 @@ class RPSArena(commands.Cog):
                 return True
             try:
                 message = await channel.send(
-                    embed=witch.table_embed(final, text), view=view
+                    embed=witch.table_embed(final, text, currency), view=view
                 )
             except Exception:
                 log.exception(
@@ -5275,13 +6128,59 @@ class RPSArena(commands.Cog):
                 guild.id,
             )
 
+    async def _witch_reconcile_stored_locked(
+        self,
+        guild: discord.Guild,
+        record: dict,
+        *,
+        text: str = "毒桃宴因重启取消。",
+    ) -> bool:
+        """Finish a stored record left behind after a restart or failed cleanup."""
+        verdict = record.get("verdict") or {}
+        token = str(record.get("token") or "")
+        if verdict:
+            final = {
+                **record,
+                "state": "finished",
+                "eaten": list(record.get("eaten") or verdict.get("eaten") or []),
+                "reveal": str(record.get("reveal") or verdict.get("reveal") or ""),
+                "text": str(record.get("text") or verdict.get("text") or ""),
+                "verdict": verdict,
+            }
+            pending = {
+                "guild_id": int(guild.id),
+                "final": final,
+                "text": str(final.get("text") or ""),
+                "view": None,
+            }
+            return await self._witch_publish_pending_result_locked(
+                guild, token, pending
+            )
+        card_text = str(record.get("text") or text)
+        pending_notice = "押注暂未退回" in card_text
+        base_text = str(record.get("base_text") or text)
+        if record.get("state") != "cancelled":
+            record = {**record, "state": "cancelled", "text": text}
+            card_text = text
+            pending_notice = False
+            if not await self._witch_persist(guild, record):
+                return False
+        if not await self._witch_refund_locked(guild, record):
+            return False
+        if pending_notice:
+            record = {**record, "text": base_text, "base_text": ""}
+            card_text = base_text
+            if not await self._witch_persist(guild, record):
+                return False
+        return await self._witch_retire_stored_card(guild, record, card_text)
+
     async def _witch_retry_orphan_locked(
         self, guild: discord.Guild, data: dict, *, text: str = "毒桃宴已取消。"
     ) -> bool:
         """Retry clearing a stored table that no longer has a live in-memory table.
 
-        A failed terminal cleanup leaves the record behind; retry the card edit and
-        only then clear the record. The token check stays in clear_token.
+        A failed terminal cleanup leaves the record behind; retry the settlement or
+        refund and card edit, and only then clear the record.
         """
         stored = data.get("witch_table") or {}
         if not stored:
@@ -5295,11 +6194,9 @@ class RPSArena(commands.Cog):
                 guild, token, pending
             ):
                 return False
-            if not await self._witch_clear_token(guild, token):
-                return False
-            data["witch_table"] = {}
-            return True
-        if not await self._witch_retire_stored_card(guild, stored, text):
+        elif not await self._witch_reconcile_stored_locked(
+            guild, stored, text=text
+        ):
             return False
         if not await self._witch_clear_token(guild, token):
             return False
@@ -5318,16 +6215,23 @@ class RPSArena(commands.Cog):
         self._witch_interactions.pop(token, None)
         self._witch_stop_locked(token, table)
         self._witch_messages.pop(token, None)
+        record = {**table, "state": "cancelled", "text": "毒桃宴因重启取消。"}
+        await self._witch_persist(guild, record)
+        refunded = await self._witch_refund_locked(guild, record)
+        cleaned = False
         if message is not None:
             try:
                 await message.delete()
+                cleaned = True
             except discord.NotFound:
-                pass
+                cleaned = True
             except Exception:
                 log.debug("rpsarena: could not delete the unloaded witch card")
-                await self._witch_persist(guild, {**table, "state": "cancelled"})
-                return
-        await self._witch_clear_token(guild, token)
+                await self._witch_persist(guild, record)
+        else:
+            cleaned = True
+        if cleaned and refunded:
+            await self._witch_clear_token(guild, token)
 
     def _witch_for_guild(self, guild_id: int):
         for token, table in self._witch_tables.items():
@@ -5419,8 +6323,9 @@ class RPSArena(commands.Cog):
             channel = self._panel_channel(guild, await self.config.guild(guild).all())
             if channel is None:
                 return None
+            currency = await bank.get_currency_name(guild)
             message = await channel.send(
-                embed=witch.table_embed(table, text), view=view
+                embed=witch.table_embed(table, text, currency), view=view
             )
         except Exception:
             log.exception("rpsarena: could not post the witch card in guild %s", guild.id)
@@ -5448,7 +6353,10 @@ class RPSArena(commands.Cog):
         if message is None:
             return None
         try:
-            await message.edit(embed=witch.table_embed(record, text), view=view)
+            currency = await bank.get_currency_name(guild)
+            await message.edit(
+                embed=witch.table_embed(record, text, currency), view=view
+            )
         except Exception:
             log.exception("rpsarena: could not edit the witch card in guild %s", guild.id)
             return None
@@ -5458,20 +6366,41 @@ class RPSArena(commands.Cog):
 
     async def _witch_abort_locked(
         self, guild: discord.Guild, token: str, text: str
-    ) -> None:
+    ) -> bool:
         table = self._witch_tables.pop(token, None)
         if table is None:
-            return
+            return True
         await self._witch_retire_pickers(table, text)
         self._witch_stop_locked(token, table)
         self._witch_interactions.pop(token, None)
-        record = {**table, "state": "cancelled"}
-        message = await self._edit_witch_card(guild, record, text, view=None)
-        if message is None:
+        try:
+            stored = await self.config.guild(guild).witch_table()
+        except Exception:
+            log.exception("rpsarena: could not read the witch table while aborting")
+            stored = {}
+        base = (
+            {**stored, **table}
+            if str((stored or {}).get("token") or "") == str(token)
+            else dict(table)
+        )
+        record = {**base, "state": "cancelled", "text": text, "verdict": {}}
+        await self._witch_persist(guild, record)
+        refunded = await self._witch_refund_locked(guild, record)
+        card_text = text
+        if not refunded:
+            card_text = (
+                text.replace("押注已退回。", "").replace("押注已退回", "").rstrip()
+                + "\n押注暂未退回，稍后会自动重试。"
+            )
+            record["base_text"] = text
+            record["text"] = card_text
+        message = await self._edit_witch_card(guild, record, card_text, view=None)
+        if message is None or not refunded:
             await self._witch_persist(guild, record)
         else:
             await self._witch_clear_token(guild, token)
         self._witch_messages.pop(token, None)
+        return refunded
 
     async def _witch_expire(self, guild: discord.Guild, token: str) -> None:
         try:
@@ -5506,7 +6435,9 @@ class RPSArena(commands.Cog):
     ) -> bool:
         guild = interaction.guild
         if guild is None:
-            await self._reply(interaction, "只能在服务器中使用。")
+            await self._reply(
+                interaction, "只能在服务器中使用。", ttl=WITCH_HINT_TTL
+            )
             return False
         cfg = self.config.guild(guild)
         user_id = int(interaction.user.id)
@@ -5561,6 +6492,9 @@ class RPSArena(commands.Cog):
                         reply = "你已有对局正在进行，无法设宴。"
                     elif self._revenge_busy(guild.id, user_id):
                         reply = "你有复仇申请正在等待回应，请先处理。"
+                    elif not await bank.can_spend(interaction.user, WITCH_STAKE):
+                        currency = await bank.get_currency_name(guild)
+                        reply = f"你的余额不足，需要 {WITCH_STAKE} {currency}。"
                     else:
                         token = secrets.token_hex(8)
                         now = time.time()
@@ -5570,6 +6504,11 @@ class RPSArena(commands.Cog):
                             "host_id": user_id,
                             "players": [user_id],
                             "state": "waiting",
+                            "stake": int(WITCH_STAKE),
+                            "before": [],
+                            "taking": [],
+                            "charged": [],
+                            "refunding": [],
                             "channel_id": 0,
                             "message_id": 0,
                             "created_at": now,
@@ -5593,7 +6532,7 @@ class RPSArena(commands.Cog):
                         message = await self._post_witch_card(
                             guild,
                             table,
-                            "女巫摆下毒桃宴，等待另一位客人赴宴。",
+                            "念念摆下毒桃宴，等待另一位客人赴宴。",
                             view=view,
                         )
                         if message is None:
@@ -5609,13 +6548,19 @@ class RPSArena(commands.Cog):
                             reply = "天梯正在重启，请稍后再试。"
                         else:
                             view.message = message
-                            persisted = await self._witch_persist(guild, table)
+                            table["before"] = [0]
+                            table["taking"] = [False]
+                            table["charged"] = [False]
+                            table["refunding"] = [False]
+                            error = await self._witch_charge_seat_locked(
+                                guild, table, 0, user_id
+                            )
                             if self._unloaded:
                                 await self._witch_retire_unloaded_card(
                                     guild, token, table, message
                                 )
                                 reply = "天梯正在重启，请稍后再试。"
-                            elif not persisted:
+                            elif error == "store":
                                 self._witch_tables.pop(token, None)
                                 self._witch_interactions.pop(token, None)
                                 self._witch_views.pop(token, None)
@@ -5633,6 +6578,11 @@ class RPSArena(commands.Cog):
                                     await self._witch_clear_token(guild, token)
                                 self._witch_messages.pop(token, None)
                                 reply = "毒桃宴发布失败，请稍后重试。"
+                            elif error:
+                                await self._witch_abort_locked(
+                                    guild, token, "扣款失败，毒桃宴已取消。"
+                                )
+                                reply = "扣款失败，毒桃宴未摆下。"
                             else:
                                 table["expire_task"] = asyncio.create_task(
                                     self._witch_expire(guild, token)
@@ -5640,7 +6590,7 @@ class RPSArena(commands.Cog):
                                 reply = "毒桃宴已摆下，等待另一位客人赴宴。"
                                 published = True
         try:
-            await self._reply(interaction, reply)
+            await self._reply(interaction, reply, ttl=WITCH_HINT_TTL)
         except Exception:
             log.exception("rpsarena: could not reply to the witch hosting request")
         return published
@@ -5654,7 +6604,9 @@ class RPSArena(commands.Cog):
     ) -> None:
         guild = interaction.guild
         if guild is None:
-            await self._reply(interaction, "只能在服务器中使用。")
+            await self._reply(
+                interaction, "只能在服务器中使用。", ttl=WITCH_HINT_TTL
+            )
             return
         cfg = self.config.guild(guild)
         user_id = int(interaction.user.id)
@@ -5700,11 +6652,19 @@ class RPSArena(commands.Cog):
                         reply = "你已有对局正在进行，无法赴宴。"
                     elif self._revenge_busy(guild.id, user_id):
                         reply = "你有复仇申请正在等待回应，请先处理。"
+                    elif not await bank.can_spend(interaction.user, WITCH_STAKE):
+                        currency = await bank.get_currency_name(guild)
+                        reply = f"你的余额不足，需要 {WITCH_STAKE} {currency}。"
                     else:
                         expire_task = table.pop("expire_task", None)
                         if expire_task is not None and not expire_task.done():
                             expire_task.cancel()
                         table["players"] = [int(table["host_id"]), user_id]
+                        for key in ("before", "taking", "charged", "refunding"):
+                            values = list(table.get(key) or [])
+                            while len(values) < 2:
+                                values.append(0 if key == "before" else False)
+                            table[key] = values[:2]
                         table["state"] = "choosing"
                         try:
                             persisted = await self._witch_persist(guild, table)
@@ -5724,22 +6684,37 @@ class RPSArena(commands.Cog):
                             )
                             reply = "毒桃宴开启失败，请稍后重试。"
                         else:
-                            self._witch_interactions.setdefault(found_token, {})[
-                                user_id
-                            ] = interaction
-                            old_view = self._witch_views.pop(found_token, None)
-                            if old_view is not None:
-                                old_view.stop()
-                            picker_targets = [
-                                (
-                                    int(player_id),
-                                    self._witch_interactions.get(found_token, {}).get(
-                                        int(player_id)
-                                    ),
+                            charge_error = await self._witch_charge_seat_locked(
+                                guild, table, 1, user_id
+                            )
+                            if charge_error:
+                                refunded = await self._witch_abort_locked(
+                                    guild,
+                                    found_token,
+                                    "扣款失败，毒桃宴已取消，押注已退回。",
                                 )
-                                for player_id in table["players"]
-                            ]
-                            reserved = True
+                                reply = (
+                                    "扣款失败，毒桃宴已取消，押注已退回。"
+                                    if refunded
+                                    else "扣款失败，毒桃宴已取消，押注暂未退回，稍后会自动重试。"
+                                )
+                            else:
+                                self._witch_interactions.setdefault(found_token, {})[
+                                    user_id
+                                ] = interaction
+                                old_view = self._witch_views.pop(found_token, None)
+                                if old_view is not None:
+                                    old_view.stop()
+                                picker_targets = [
+                                    (
+                                        int(player_id),
+                                        self._witch_interactions.get(found_token, {}).get(
+                                            int(player_id)
+                                        ),
+                                    )
+                                    for player_id in table["players"]
+                                ]
+                                reserved = True
         delivered = []
         failed_text = ""
         if reserved:
@@ -5751,7 +6726,7 @@ class RPSArena(commands.Cog):
                     view = witch.WitchPoisonView(self, found_token, player_id)
                     try:
                         handle = await picker_interaction.followup.send(
-                            "女巫端上 9 颗桃子。悄悄选一颗下毒，别让对家看见。",
+                            "念念端上 9 颗桃子。悄悄选一颗下毒，别让对家看见。",
                             view=view,
                             ephemeral=True,
                         )
@@ -5828,10 +6803,12 @@ class RPSArena(commands.Cog):
                         await self._edit_witch_card(
                             guild,
                             table,
-                            "女巫正在下毒，等待两位客人选完。",
+                            "念念正在下毒，等待两位客人选完。",
                             view=None,
                         )
-                        reply = "已赴宴，女巫正在下毒。"
+                        # The joiner already gets the private poison picker; skip a
+                        # second confirmation so the chat stays quiet.
+                        reply = ""
                     else:
                         reply = "已赴宴，毒桃宴已开席。"
             except BaseException:
@@ -5850,7 +6827,8 @@ class RPSArena(commands.Cog):
                         guild.id,
                     )
                 raise
-        await self._reply(interaction, reply)
+        if reply:
+            await self._reply(interaction, reply, ttl=WITCH_HINT_TTL)
 
     async def _witch_cancel(
         self,
@@ -5861,7 +6839,9 @@ class RPSArena(commands.Cog):
     ) -> None:
         guild = interaction.guild
         if guild is None:
-            await self._reply(interaction, "只能在服务器中使用。")
+            await self._reply(
+                interaction, "只能在服务器中使用。", ttl=WITCH_HINT_TTL
+            )
             return
         cfg = self.config.guild(guild)
         user_id = int(interaction.user.id)
@@ -5894,7 +6874,7 @@ class RPSArena(commands.Cog):
                             guild, found_token, "毒桃宴已撤席。"
                         )
                         reply = "毒桃宴已撤席。"
-        await self._reply(interaction, reply)
+        await self._reply(interaction, reply, ttl=WITCH_HINT_TTL)
 
     async def _witch_poison_pick(
         self,
@@ -5989,10 +6969,17 @@ class RPSArena(commands.Cog):
                 if handle is not None:
                     try:
                         await handle.edit(
-                            content=f"时间到，女巫替你选了 {number} 号。", view=view
+                            content=f"时间到，念念替你选了 {number} 号。", view=None
                         )
                     except Exception:
                         log.debug("rpsarena: could not edit the poison picker")
+                    picker_interaction = self._witch_interactions.get(token, {}).get(
+                        int(player_id)
+                    )
+                    if picker_interaction is not None:
+                        await self._ttl_ephemeral(
+                            picker_interaction, handle, ttl=WITCH_HINT_TTL
+                        )
                 await self._witch_maybe_start_locked(guild, token)
         except asyncio.CancelledError:
             raise
@@ -6071,7 +7058,9 @@ class RPSArena(commands.Cog):
     ) -> None:
         guild = interaction.guild
         if guild is None:
-            await self._reply(interaction, "只能在服务器中使用。")
+            await self._reply(
+                interaction, "只能在服务器中使用。", ttl=WITCH_HINT_TTL
+            )
             return
         user_id = int(interaction.user.id)
         reply = ""
@@ -6104,7 +7093,15 @@ class RPSArena(commands.Cog):
                     guild, table, int(number), timeout=False
                 )
                 reply = str(result.get("reply") or "")
-        await self._reply(interaction, reply)
+        if reply:
+            await self._reply(
+                interaction, reply, edit_original=True, ttl=WITCH_HINT_TTL
+            )
+        else:
+            try:
+                await interaction.delete_original_response()
+            except Exception:
+                log.debug("rpsarena: could not clear the witch bite response")
 
     async def _witch_turn_timeout(
         self,
@@ -6177,28 +7174,59 @@ class RPSArena(commands.Cog):
             players = [int(player or 0) for player in (table.get("players") or [])]
             loser = player_id
             winner = witch.winner_of(players, loser)
-            reveal = witch.poison_reveal(table.get("poisons") or {}, players)
-            table["state"] = "finished"
-            table["turn_id"] = 0
-            self._witch_stop_locked(token, table)
-            result_view = witch.WitchAgainView(self, players)
-            self._track_view(result_view)
+            try:
+                verdict = await self._witch_verdict_locked(
+                    guild, table, loser, number, timeout=timeout
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception(
+                    "rpsarena: could not prepare the witch verdict in guild %s",
+                    guild.id,
+                )
+                refunded = await self._witch_abort_locked(
+                    guild, token, "毒桃宴结算失败，押注已退回。"
+                )
+                return {
+                    "reply": (
+                        "毒桃宴结算失败，押注已退回。"
+                        if refunded
+                        else "毒桃宴结算失败，押注暂未退回，稍后会自动重试。"
+                    ),
+                    "finished": True,
+                    "winner": winner,
+                    "loser": loser,
+                }
             final = {
                 **table,
                 "state": "finished",
+                "turn_id": 0,
                 "eaten": list(table.get("eaten") or []),
-                "reveal": reveal,
+                "reveal": verdict["reveal"],
+                "text": verdict["text"],
+                "verdict": verdict,
             }
+            if not await self._witch_persist(guild, final):
+                refunded = await self._witch_abort_locked(
+                    guild, token, "毒桃宴结算失败，押注已退回。"
+                )
+                return {
+                    "reply": (
+                        "毒桃宴结算失败，押注已退回。"
+                        if refunded
+                        else "毒桃宴结算失败，押注暂未退回，稍后会自动重试。"
+                    ),
+                    "finished": True,
+                    "winner": winner,
+                    "loser": loser,
+                }
+            self._witch_stop_locked(token, table)
+            result_view = witch.WitchAgainView(self, players)
+            self._track_view(result_view)
             self._witch_tables.pop(token, None)
             self._witch_interactions.pop(token, None)
-            prefix = (
-                f"时间到，{number} 号桃被塞进了 <@{loser}> 的嘴里。\n"
-                if timeout
-                else ""
-            )
-            text = (
-                f"{prefix}毒桃宴散场 · 胜者 <@{winner}> ／ 中毒者 <@{loser}> · 请自罚一杯。"
-            )
+            text = verdict["text"]
             message = await self._edit_witch_card(guild, final, text, view=result_view)
             for _ in range(2):
                 if message is not None or self._unloaded:
@@ -6208,7 +7236,13 @@ class RPSArena(commands.Cog):
                     guild, final, text, view=result_view
                 )
             result_view.message = message
-            if message is not None:
+            settled = await self._witch_settle_locked(guild, final)
+            if message is not None and settled:
+                new_text = str(final.get("text") or text)
+                if new_text != text:
+                    await self._edit_witch_card(
+                        guild, final, new_text, view=result_view
+                    )
                 await self._witch_persist(guild, final)
                 await self._witch_clear_token(guild, token)
             else:
@@ -6271,14 +7305,7 @@ class RPSArena(commands.Cog):
         table["turn_task"] = asyncio.create_task(
             self._witch_turn_timeout(guild, token, table["turn_seq"], deadline)
         )
-        return {
-            "reply": (
-                f"时间到，你吃掉了 {number} 号桃。"
-                if timeout
-                else f"你吃掉了 {number} 号桃。"
-            ),
-            "finished": False,
-        }
+        return {"reply": "", "finished": False}
 
     @staticmethod
     def _witch_card_published(message) -> bool:
@@ -6329,10 +7356,7 @@ class RPSArena(commands.Cog):
                     elif not await self._witch_clear_token(guild, token):
                         keep_record = True
                     return
-                retired = await self._witch_retire_stored_card(
-                    guild, record, "毒桃宴因重启取消。"
-                )
-                if not retired:
+                if not await self._witch_reconcile_stored_locked(guild, record):
                     keep_record = True
             except asyncio.CancelledError:
                 keep_record = True
@@ -6357,7 +7381,7 @@ class RPSArena(commands.Cog):
     @commands.hybrid_command(name="黑暗决斗")
     @commands.guild_only()
     async def 黑暗决斗(self, ctx: commands.Context) -> None:
-        """打开黑暗决斗面板（个人、排行榜、猜拳、断桥、一桃杀三士）。"""
+        """打开黑暗决斗面板（个人、排行榜、猜拳、断桥、二桃杀三士）。"""
         if ctx.interaction is None:
             await ctx.send("请使用斜杠命令 /黑暗决斗。")
             return
@@ -6379,7 +7403,7 @@ class RPSArena(commands.Cog):
             "选择要前往的入口：\n"
             "个人：赛季战绩与每日救济金\n"
             "排行榜：本赛季积分排名\n"
-            "游戏：猜拳、断桥与一桃杀三士"
+            "游戏：猜拳、断桥与二桃杀三士"
         )
         try:
             await interaction.response.send_message(
@@ -6391,14 +7415,14 @@ class RPSArena(commands.Cog):
             view.stop()
             await self._reply(interaction, "无法打开黑暗决斗面板，请重试。")
 
-    @commands.hybrid_group(name="一桃杀三士", invoke_without_command=True)
+    @commands.hybrid_group(name="二桃杀三士", invoke_without_command=True)
     @commands.guild_only()
-    async def 一桃杀三士(self, ctx: commands.Context) -> None:
-        """一桃杀三士：两人九颗桃子的毒药对局。"""
+    async def 二桃杀三士(self, ctx: commands.Context) -> None:
+        """二桃杀三士：两人九颗桃子的毒药对局。"""
         await ctx.send("请使用子命令：设宴、赴宴、撤宴。")
 
-    @一桃杀三士.command(name="设宴")
-    async def 一桃设宴(self, ctx: commands.Context) -> None:
+    @二桃杀三士.command(name="设宴")
+    async def 二桃设宴(self, ctx: commands.Context) -> None:
         """摆下一桌毒桃宴。"""
         if ctx.interaction is None:
             await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
@@ -6406,8 +7430,8 @@ class RPSArena(commands.Cog):
         await ctx.defer(ephemeral=True)
         await self._witch_open(ctx.interaction, command=True)
 
-    @一桃杀三士.command(name="赴宴")
-    async def 一桃赴宴(self, ctx: commands.Context) -> None:
+    @二桃杀三士.command(name="赴宴")
+    async def 二桃赴宴(self, ctx: commands.Context) -> None:
         """赴当前等待中的毒桃宴。"""
         if ctx.interaction is None:
             await ctx.send("请使用斜杠命令，或点击面板上的按钮。")
@@ -6415,8 +7439,8 @@ class RPSArena(commands.Cog):
         await ctx.defer(ephemeral=True)
         await self._witch_join(ctx.interaction)
 
-    @一桃杀三士.command(name="撤宴")
-    async def 一桃撤宴(self, ctx: commands.Context) -> None:
+    @二桃杀三士.command(name="撤宴")
+    async def 二桃撤宴(self, ctx: commands.Context) -> None:
         """设宴人撤掉等待中的毒桃宴。"""
         if ctx.interaction is None:
             await ctx.send("请使用斜杠命令，或点击面板上的按钮。")

@@ -183,6 +183,8 @@ class FakeResponse:
     def __init__(self, outbox):
         self.outbox = outbox
         self._done = False
+        self.deferred = False
+        self.thinking = None
 
     def is_done(self):
         return self._done
@@ -202,6 +204,8 @@ class FakeResponse:
 
     async def defer(self, *, ephemeral=False, thinking=False):
         self._done = True
+        self.deferred = True
+        self.thinking = thinking
         self.outbox.append(
             {
                 "via": "response_defer",
@@ -295,6 +299,25 @@ class FakeInteraction:
             }
         )
         return FakeMessage(0)
+
+    async def delete_original_response(self):
+        # A component defer without thinking is a message update whose original
+        # response is the public message itself; deleting it removes that card.
+        if (
+            self.response.deferred
+            and self.response.thinking is False
+            and self.message is not None
+        ):
+            await self.message.delete()
+        self.outbox.append(
+            {
+                "via": "delete_original",
+                "content": None,
+                "embed": None,
+                "view": None,
+                "ephemeral": True,
+            }
+        )
 
 
 class FakeCtx:
@@ -506,6 +529,11 @@ async def reset(*, balances=None, **overrides):
         await mcfg.season.set(0)
         await mcfg.claim_day.set(0)
         await mcfg.games.set(0)
+        await mcfg.witch_wins.set(0)
+        await mcfg.witch_losses.set(0)
+        await mcfg.witch_win_streak.set(0)
+        await mcfg.witch_loss_streak.set(0)
+        await mcfg.witch_best_win_streak.set(0)
 
     await bank.set_currency_name("credits", guild)
     if default_max_balance is not None:
@@ -1337,9 +1365,9 @@ async def test_game_menu_opens_ephemeral_with_options():
         "断桥离桌",
         "断桥开始",
         "断桥取消",
-        "一桃设宴",
-        "一桃赴宴",
-        "一桃撤宴",
+        "二桃设宴",
+        "二桃赴宴",
+        "二桃撤宴",
     ]
     assert view in cog._temp_views
 
@@ -6046,7 +6074,7 @@ async def test_slash_challenge_accept_and_cancel():
     assert [button.label for button in games.children] == [
         "猜拳",
         "断桥",
-        "一桃",
+        "二桃",
         "返回",
     ]
     _, rps = await press_hub(games, "猜拳", ALICE)

@@ -1,4 +1,4 @@
-"""一桃杀三士 rules, table cards and private poison picker.
+"""二桃杀三士 rules, table cards and private poison picker.
 
 Pure helpers plus the Discord views. The package constants are read through the
 ``rpsarena`` module at call time, so a test may patch them and the rules follow.
@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import random
 import re
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import discord
 
@@ -27,6 +27,69 @@ def remaining(eaten: Sequence[int]) -> List[int]:
 def auto_choice(options: Sequence[int]) -> int:
     """Pick one of the given numbers, used when a player times out."""
     return int(random.choice(list(options)))
+
+
+def pot_split(stake: int, players: int) -> Tuple[int, int]:
+    """Return (winner prize, pool fee) for a pot of stake * players."""
+    pot = int(stake) * int(players)
+    fee = pot * int(rpsarena.WITCH_FEE_PERCENT) // 100
+    return pot - fee, fee
+
+
+def streak_bonus(loser_win_streak: int, winner_loss_streak: int) -> Tuple[int, int]:
+    """Extra chips from the loser: ending a win run and ending a losing run."""
+    minimum = int(rpsarena.WITCH_STREAK_MIN)
+    unit = int(rpsarena.WITCH_STREAK_UNIT)
+    ended = int(loser_win_streak) * unit if int(loser_win_streak) >= minimum else 0
+    comeback = (
+        int(winner_loss_streak) * unit
+        if int(winner_loss_streak) >= minimum
+        else 0
+    )
+    return ended, comeback
+
+
+def next_streak(
+    win_streak: int, loss_streak: int, best_win_streak: int, won: bool
+) -> Tuple[int, int, int]:
+    """Return (win_streak, loss_streak, best_win_streak) after one result."""
+    if won:
+        new_win = int(win_streak) + 1
+        return new_win, 0, max(int(best_win_streak), new_win)
+    return 0, int(loss_streak) + 1, int(best_win_streak)
+
+
+def leaderboard_rows(members: dict, limit: Optional[int] = None) -> List[dict]:
+    """二桃榜 rows: wins first, then win rate, then best streak, then id."""
+    rows = []
+    for member_id, data in (members or {}).items():
+        data = data or {}
+        wins = int(data.get("witch_wins") or 0)
+        losses = int(data.get("witch_losses") or 0)
+        games = wins + losses
+        if games <= 0:
+            continue
+        rows.append(
+            {
+                "id": int(member_id),
+                "wins": wins,
+                "losses": losses,
+                "games": games,
+                "rate": wins * 100 // games,
+                "win_streak": int(data.get("witch_win_streak") or 0),
+                "loss_streak": int(data.get("witch_loss_streak") or 0),
+                "best": int(data.get("witch_best_win_streak") or 0),
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            -row["wins"],
+            -row["wins"] / row["games"],
+            -row["best"],
+            row["id"],
+        )
+    )
+    return rows if limit is None else rows[: int(limit)]
 
 
 def first_player(players: Sequence[int]) -> int:
@@ -71,16 +134,26 @@ def peach_grid(eaten: Sequence[int]) -> str:
     return "\n".join(rows)
 
 
-def table_embed(record: dict, text: str) -> discord.Embed:
+def table_embed(record: dict, text: str, currency: str) -> discord.Embed:
     """The public card for a table, from waiting through the final reveal."""
     embed = discord.Embed(
-        title="一桃杀三士 · 毒桃宴", description=text, color=discord.Color.gold()
+        title="二桃杀三士 · 毒桃宴", description=text, color=discord.Color.gold()
     )
     players = [int(player_id or 0) for player_id in (record.get("players") or [])]
     count = len(players)
+    stake = int(record.get("stake") or int(rpsarena.WITCH_STAKE))
+    prize, fee = pot_split(stake, int(rpsarena.WITCH_PLAYERS))
     embed.add_field(
         name="人数",
         value=f"{count}/{int(rpsarena.WITCH_PLAYERS)} 人",
+        inline=True,
+    )
+    embed.add_field(
+        name="押注",
+        value=(
+            f"每人 {stake} {currency} · 赢家 {prize} {currency}，"
+            f"{fee} {currency} 进奖池"
+        ),
         inline=True,
     )
     embed.add_field(
@@ -154,7 +227,10 @@ class WitchCardView(discord.ui.View):
 
     def _callback(self, number: int, turn_seq: int):
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True)
+            # thinking=True creates a separate ephemeral response; without it a
+            # component defer is a message update whose original response is the
+            # public table card, and deleting it would remove the card.
+            await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._witch_bite(
                 interaction, self.token, number, turn_seq
             )
@@ -190,6 +266,9 @@ class WitchPoisonView(discord.ui.View):
             await interaction.response.send_message(
                 "这不是你的毒药消息。", ephemeral=True
             )
+            await self.cog._ttl_ephemeral(
+                interaction, ttl=rpsarena.WITCH_HINT_TTL
+            )
             return
         await interaction.response.defer(ephemeral=True)
         error = await self.cog._witch_poison_pick(
@@ -197,13 +276,23 @@ class WitchPoisonView(discord.ui.View):
         )
         if error:
             handle = await interaction.followup.send(error, ephemeral=True)
-            await self.cog._ttl_ephemeral(interaction, handle)
+            await self.cog._ttl_ephemeral(
+                interaction, handle, ttl=rpsarena.WITCH_HINT_TTL
+            )
             return
         self.disable_all()
         self.stop()
+        # 念念 is the witch hosting the table; this message stays private so the
+        # other guest never learns which peach was poisoned. Drop the 1-9
+        # buttons and let the short confirmation clear itself.
         await interaction.edit_original_response(
-            content=f"你已给 {number} 号桃下毒。", view=self
+            content=f"念念给 {number} 号桃下了毒，别让对家看见。",
+            view=None,
         )
+        if self.message is not None:
+            await self.cog._ttl_ephemeral(
+                interaction, self.message, ttl=rpsarena.WITCH_HINT_TTL
+            )
 
     def _callback(self, number: int):
         async def callback(interaction: discord.Interaction) -> None:
@@ -268,10 +357,16 @@ class WitchAgainView(discord.ui.View):
             await interaction.response.send_message(
                 "这一局不是你参加的。", ephemeral=True
             )
+            await self.cog._ttl_ephemeral(
+                interaction, ttl=rpsarena.WITCH_HINT_TTL
+            )
             return
         if self._busy:
             await interaction.response.send_message(
                 "正在摆下一桌，请稍候。", ephemeral=True
+            )
+            await self.cog._ttl_ephemeral(
+                interaction, ttl=rpsarena.WITCH_HINT_TTL
             )
             return
         self._busy = True
