@@ -5494,6 +5494,7 @@ class RPSArena(commands.Cog):
             "bonus_taking": False,
             "bonus_taken": False,
             "bonus_review": False,
+            "bonus_capped": False,
             "loser_before": loser_balance,
             "pool_return": 0,
             "pool_returned": False,
@@ -5589,6 +5590,15 @@ class RPSArena(commands.Cog):
         if max_balance:
             capacity = max(0, int(max_balance) - winner_balance)
 
+        def bonus_available(amount: int, balance: int) -> int:
+            available = min(amount, max(0, balance))
+            if capacity is not None:
+                room = max(0, capacity - prize)
+                if room < available:
+                    verdict["bonus_capped"] = True
+                available = min(available, room)
+            return available
+
         def return_capped_prize(collected: int) -> None:
             verdict["pool_return"] = prize + collected
             verdict["bonus_actual"] = 0
@@ -5670,9 +5680,7 @@ class RPSArena(commands.Cog):
                 except Exception:
                     log.exception("rpsarena: could not read the witch loser balance")
                     return False
-                available = min(due, max(0, now))
-                if capacity is not None:
-                    available = min(available, max(0, capacity - prize))
+                available = bonus_available(due, now)
                 verdict["bonus_actual"] = available
                 if available <= 0:
                     verdict["bonus_taken"] = True
@@ -5719,9 +5727,7 @@ class RPSArena(commands.Cog):
                         verdict["bonus_taken"] = True
                         verdict["bonus_taking"] = False
                     elif now == baseline:
-                        available = min(actual, max(0, now))
-                        if capacity is not None:
-                            available = min(available, max(0, capacity - prize))
+                        available = bonus_available(actual, now)
                         if available <= 0:
                             verdict["bonus_actual"] = 0
                             verdict["bonus_taken"] = True
@@ -5777,10 +5783,16 @@ class RPSArena(commands.Cog):
                 ]
                 actual_now = int(verdict.get("bonus_actual") or 0)
                 if actual_now < due:
-                    lines.append(
-                        f"<@{int(verdict.get('loser') or 0)}> 余额不足，彩头只付了 "
-                        f"{actual_now}/{due} {currency}。"
-                    )
+                    if verdict.get("bonus_capped"):
+                        lines.append(
+                            f"赢家余额上限，彩头只付了 "
+                            f"{actual_now}/{due} {currency}。"
+                        )
+                    else:
+                        lines.append(
+                            f"<@{int(verdict.get('loser') or 0)}> 余额不足，彩头只付了 "
+                            f"{actual_now}/{due} {currency}。"
+                        )
                 if verdict.get("bonus_review"):
                     lines.append(
                         f"<@{int(verdict.get('loser') or 0)}> 的余额在结算时发生变动，"

@@ -1647,6 +1647,41 @@ async def test_witch_streak_bonus_clamped_by_balance():
     assert "只付了 0/30" in (card.embed.description or "")
 
 
+async def test_witch_streak_bonus_limited_by_winner_cap():
+    try:
+        await reset(balances={ALICE: 1000, BOB: 940})
+        await base.bank.set_max_balance(1000, guild)
+        alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+        await alice_cfg.witch_win_streak.set(3)
+        _, _, _table, card = await start_game(
+            ALICE, BOB, poison1=1, poison2=2, first=ALICE
+        )
+        await eat(card, ALICE, 1)
+        assert await base.balance(ALICE) == 930
+        assert await base.balance(BOB) == 1000
+        assert (await base.state())["pool"] == 10
+        description = card.embed.description or ""
+        assert "赢家余额上限，彩头只付了 20/30 credits。" in description
+        assert "余额不足" not in description
+
+        await reset(balances={ALICE: 1000, BOB: 940})
+        await base.bank.set_max_balance(980, guild)
+        alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+        await alice_cfg.witch_win_streak.set(3)
+        _, _, _table, card = await start_game(
+            ALICE, BOB, poison1=1, poison2=2, first=ALICE
+        )
+        await eat(card, ALICE, 1)
+        assert await base.balance(ALICE) == 950
+        assert await base.balance(BOB) == 980
+        assert (await base.state())["pool"] == 10
+        description = card.embed.description or ""
+        assert "赢家余额上限，彩头只付了 0/30 credits。" in description
+        assert "余额不足" not in description
+    finally:
+        await base.bank.set_max_balance(base.default_max_balance, guild)
+
+
 async def test_witch_cancelled_game_leaves_streaks_unchanged():
     await reset()
     seeds = {
@@ -2172,6 +2207,7 @@ TESTS = (
     test_witch_comeback_bonus_taken_from_loser,
     test_witch_both_streak_bonuses_stack,
     test_witch_streak_bonus_clamped_by_balance,
+    test_witch_streak_bonus_limited_by_winner_cap,
     test_witch_cancelled_game_leaves_streaks_unchanged,
     test_witch_refund_survives_failed_card_edit_without_paying_twice,
     test_witch_charge_failure_after_money_moved_refunds,
