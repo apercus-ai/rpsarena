@@ -227,7 +227,10 @@ class WitchCardView(discord.ui.View):
 
     def _callback(self, number: int, turn_seq: int):
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True)
+            # thinking=True creates a separate ephemeral response; without it a
+            # component defer is a message update whose original response is the
+            # public table card, and deleting it would remove the card.
+            await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog._witch_bite(
                 interaction, self.token, number, turn_seq
             )

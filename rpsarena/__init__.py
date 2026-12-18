@@ -5121,6 +5121,7 @@ class RPSArena(commands.Cog):
             "charged",
             "refunding",
             "refund_before",
+            "base_text",
             "text",
             "verdict",
         )
@@ -5586,49 +5587,63 @@ class RPSArena(commands.Cog):
         capacity = None
         if max_balance:
             capacity = max(0, int(max_balance) - winner_balance)
-        if not verdict.get("paid") and capacity is not None and capacity < prize:
-            collected = (
-                int(verdict.get("bonus_actual") or 0)
-                if verdict.get("bonus_taken")
-                else 0
-            )
+
+        def return_capped_prize(collected: int) -> None:
             verdict["pool_return"] = prize + collected
             verdict["bonus_actual"] = 0
             verdict["bonus_taken"] = True
             verdict["bonus_taking"] = False
             verdict["paid"] = True
             verdict["unpaid"] = True
-            if "已退回奖池" not in str(verdict.get("text") or ""):
-                text = str(verdict.get("text") or "")
-                if collected:
-                    text += (
-                        f"\n赢家余额达到上限，"
-                        f"{prize + collected} {currency} 已退回奖池。"
-                    )
-                else:
-                    old_line = (
-                        f"胜者获得 {prize} {currency}，"
-                        f"{int(verdict.get('fee') or 0)} {currency} 进入奖池。"
-                    )
-                    new_line = (
-                        f"赢家余额达到上限，{prize} {currency} 已退回奖池，"
-                        f"{int(verdict.get('fee') or 0)} {currency} 进入奖池。"
-                    )
-                    if old_line in text:
-                        text = text.replace(old_line, new_line)
-                    else:
-                        text += f"\n赢家余额达到上限，{prize} {currency} 已退回奖池。"
-                    lines = [
-                        line
-                        for line in text.split("\n")
-                        if not line.startswith("🔥")
-                        and not line.startswith("💪")
-                        and "余额不足，彩头只付了" not in line
-                    ]
-                    text = "\n".join(lines)
-                    if int(verdict.get("bonus_due") or 0) > 0:
-                        text += "\n赢家余额达到上限，本局彩头未收取。"
-                verdict["text"] = text
+            if "已退回奖池" in str(verdict.get("text") or ""):
+                return
+            fee = int(verdict.get("fee") or 0)
+            old_line = f"胜者获得 {prize} {currency}，{fee} {currency} 进入奖池。"
+            if collected:
+                new_line = (
+                    f"赢家余额达到上限，{prize} {currency} 和已扣彩头 "
+                    f"{collected} {currency} 已退回奖池，{fee} {currency} 进入奖池。"
+                )
+            else:
+                new_line = (
+                    f"赢家余额达到上限，{prize} {currency} 已退回奖池，"
+                    f"{fee} {currency} 进入奖池。"
+                )
+            text = str(verdict.get("text") or "")
+            if old_line in text:
+                text = text.replace(old_line, new_line)
+            else:
+                text += (
+                    f"\n赢家余额达到上限，{prize + collected} {currency} 已退回奖池。"
+                )
+            lines = [
+                line
+                for line in text.split("\n")
+                if not line.startswith("🔥")
+                and not line.startswith("💪")
+                and "彩头只付了" not in line
+            ]
+            text = "\n".join(lines)
+            if int(verdict.get("bonus_due") or 0) > 0 and not collected:
+                text += "\n赢家余额达到上限，本局彩头未收取。"
+            verdict["text"] = text
+
+        # Only a fresh settlement checks the cap here. An in-flight payout or
+        # bonus must be reconciled first so a prize that already landed is not
+        # counted as returned to the pool.
+        if (
+            not verdict.get("paid")
+            and not verdict.get("paying")
+            and not verdict.get("bonus_taking")
+            and capacity is not None
+            and capacity < prize
+        ):
+            collected = (
+                int(verdict.get("bonus_actual") or 0)
+                if verdict.get("bonus_taken")
+                else 0
+            )
+            return_capped_prize(collected)
         pool_return = int(verdict.get("pool_return") or 0)
         if not verdict.get("committed"):
             flags = {"committed": True}
@@ -5733,20 +5748,32 @@ class RPSArena(commands.Cog):
                         verdict["bonus_taking"] = False
                     if not await self._witch_persist(guild, record):
                         return False
-        if due > 0 and int(verdict.get("bonus_actual") or 0) < due:
-            actual_now = int(verdict.get("bonus_actual") or 0)
+        if (
+            not verdict.get("paid")
+            and not verdict.get("paying")
+            and capacity is not None
+            and capacity < prize
+        ):
+            collected = (
+                int(verdict.get("bonus_actual") or 0)
+                if verdict.get("bonus_taken")
+                else 0
+            )
+            return_capped_prize(collected)
+        if due > 0:
             text_now = str(verdict.get("text") or "")
             if "彩头未收取" not in text_now and "已退回奖池" not in text_now:
                 lines = [
                     line
                     for line in text_now.split("\n")
-                    if "余额不足，彩头只付了" not in line
-                    and "余额变动，彩头只付了" not in line
+                    if "彩头只付了" not in line
                 ]
-                lines.append(
-                    f"<@{int(verdict.get('loser') or 0)}> 余额不足，彩头只付了 "
-                    f"{actual_now}/{due} {currency}。"
-                )
+                actual_now = int(verdict.get("bonus_actual") or 0)
+                if actual_now < due:
+                    lines.append(
+                        f"<@{int(verdict.get('loser') or 0)}> 余额不足，彩头只付了 "
+                        f"{actual_now}/{due} {currency}。"
+                    )
                 verdict["text"] = "\n".join(lines)
         if not verdict.get("paid"):
             winner = int(verdict.get("winner") or 0)
@@ -6106,13 +6133,21 @@ class RPSArena(commands.Cog):
                 guild, token, pending
             )
         card_text = str(record.get("text") or text)
+        pending_notice = "押注暂未退回" in card_text
+        base_text = str(record.get("base_text") or text)
         if record.get("state") != "cancelled":
             record = {**record, "state": "cancelled", "text": text}
             card_text = text
+            pending_notice = False
             if not await self._witch_persist(guild, record):
                 return False
         if not await self._witch_refund_locked(guild, record):
             return False
+        if pending_notice:
+            record = {**record, "text": base_text, "base_text": ""}
+            card_text = base_text
+            if not await self._witch_persist(guild, record):
+                return False
         return await self._witch_retire_stored_card(guild, record, card_text)
 
     async def _witch_retry_orphan_locked(
@@ -6333,6 +6368,7 @@ class RPSArena(commands.Cog):
                 text.replace("押注已退回。", "").replace("押注已退回", "").rstrip()
                 + "\n押注暂未退回，稍后会自动重试。"
             )
+            record["base_text"] = text
             record["text"] = card_text
         message = await self._edit_witch_card(guild, record, card_text, view=None)
         if message is None or not refunded:
@@ -7034,7 +7070,9 @@ class RPSArena(commands.Cog):
                 )
                 reply = str(result.get("reply") or "")
         if reply:
-            await self._reply(interaction, reply, ttl=WITCH_HINT_TTL)
+            await self._reply(
+                interaction, reply, edit_original=True, ttl=WITCH_HINT_TTL
+            )
         else:
             try:
                 await interaction.delete_original_response()

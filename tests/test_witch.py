@@ -1837,6 +1837,160 @@ async def test_witch_cap_returns_prize_to_pool_and_updates_card():
         await base.bank.set_max_balance(base.default_max_balance, guild)
 
 
+async def test_witch_safe_bite_keeps_public_card():
+    await reset()
+    _, _, _table, card = await start_game(
+        ALICE, BOB, poison1=2, poison2=3, first=ALICE
+    )
+    inter = interaction(ALICE)
+    await base.press(card.view, "1", inter)
+    assert not card.deleted
+    assert field(card.embed, "轮到") == f"<@{BOB}>"
+    assert any(
+        entry.get("via") == "response_defer" and entry.get("thinking") is True
+        for entry in inter.outbox
+    )
+
+
+async def test_witch_recovery_does_not_return_already_paid_prize_to_pool():
+    await reset(balances={BOB: 900})
+    await base.bank.set_max_balance(1000, guild)
+    try:
+        _, _, _table, card = await start_game(
+            ALICE, BOB, poison1=1, poison2=2, first=ALICE
+        )
+        original = cog._witch_persist
+
+        async def fail_paid(guild_, table):
+            if (table.get("verdict") or {}).get("paid"):
+                return False
+            return await original(guild_, table)
+
+        cog._witch_persist = fail_paid
+        try:
+            await eat(card, ALICE, 1)
+        finally:
+            cog._witch_persist = original
+        assert await base.balance(BOB) == 940
+        assert (await base.state())["pool"] == 10
+        cog.cog_unload()
+        fresh = rpsarena.RPSArena(base.bot)
+        base.patch_guild_lookup()
+        try:
+            await fresh.cog_load()
+        finally:
+            base.unpatch_guild_lookup()
+            fresh.cog_unload()
+        assert await base.balance(BOB) == 940
+        assert (await base.state())["pool"] == 10
+        assert (await base.state())["witch_table"] == {}
+    finally:
+        await base.bank.set_max_balance(base.default_max_balance, guild)
+
+
+async def test_witch_recovery_cap_preserves_collected_bonus():
+    await reset(balances={BOB: 900})
+    await base.bank.set_max_balance(1000, guild)
+    try:
+        alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+        await alice_cfg.witch_win_streak.set(3)
+        _, _, _table, card = await start_game(
+            ALICE, BOB, poison1=1, poison2=2, first=ALICE
+        )
+        original = cog._witch_persist
+
+        async def fail_paying(guild_, table):
+            if (table.get("verdict") or {}).get("paying"):
+                return False
+            return await original(guild_, table)
+
+        cog._witch_persist = fail_paying
+        try:
+            await eat(card, ALICE, 1)
+        finally:
+            cog._witch_persist = original
+        assert await base.balance(ALICE) == 920
+        assert (await base.state())["pool"] == 10
+        await base.bank.deposit_credits(members[BOB], 100)
+        cog.cog_unload()
+        fresh = rpsarena.RPSArena(base.bot)
+        base.patch_guild_lookup()
+        try:
+            await fresh.cog_load()
+        finally:
+            base.unpatch_guild_lookup()
+            fresh.cog_unload()
+        assert await base.balance(BOB) == 950
+        assert (await base.state())["pool"] == 130
+        assert (await base.state())["witch_table"] == {}
+        description = card.embed.description or ""
+        assert "胜者获得 90 credits" not in description
+        assert "已退回奖池" in description
+    finally:
+        await base.bank.set_max_balance(base.default_max_balance, guild)
+
+
+async def test_witch_bonus_text_updates_when_late_balance_covers_shortfall():
+    await reset(balances={ALICE: 60})
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_win_streak.set(3)
+    _, _, _table, card = await start_game(
+        ALICE, BOB, poison1=1, poison2=2, first=ALICE
+    )
+    original = cog._edit_witch_card
+    topped = {"done": False}
+
+    async def edit_and_top(guild_, record, text, view=None):
+        if not topped["done"]:
+            topped["done"] = True
+            await base.bank.deposit_credits(members[ALICE], 20)
+        return await original(guild_, record, text, view=view)
+
+    cog._edit_witch_card = edit_and_top
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        cog._edit_witch_card = original
+    assert topped["done"] is True
+    assert await base.balance(ALICE) == 0
+    assert await base.balance(BOB) == 1070
+    assert "彩头只付了" not in (card.embed.description or "")
+
+
+async def test_witch_refund_retry_clears_pending_notice():
+    await reset()
+    await open_table(ALICE)
+    token, _table = next(iter(cog._witch_tables.items()))
+    card = cog._witch_messages[token]
+    real_deposit = base.bank.deposit_credits
+    failed = {"done": False}
+
+    async def fail_once(member, amount):
+        if not failed["done"]:
+            failed["done"] = True
+            raise RuntimeError("refund down")
+        return await real_deposit(member, amount)
+
+    base.bank.deposit_credits = fail_once
+    try:
+        refunded = await cog._witch_abort_locked(
+            guild, token, "毒桃宴已撤席，押注已退回。"
+        )
+    finally:
+        base.bank.deposit_credits = real_deposit
+    assert refunded is False
+    assert "暂未退回" in (card.embed.description or "")
+    stored = (await base.state())["witch_table"]
+    async with cog._lock(guild):
+        assert await cog._witch_retry_orphan_locked(
+            guild, {"witch_table": stored}
+        )
+    assert "暂未退回" not in (card.embed.description or "")
+    assert "押注已退回" in (card.embed.description or "")
+    assert await base.balance(ALICE) == 1000
+    assert (await base.state())["witch_table"] == {}
+
+
 async def test_witch_pool_commit_reads_back_after_save_error():
     await reset()
     _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
@@ -1980,6 +2134,11 @@ TESTS = (
     test_witch_bonus_not_withdrawn_twice_when_prize_retry,
     test_witch_verdict_failure_refunds_instead_of_leaving_table,
     test_witch_cap_returns_prize_to_pool_and_updates_card,
+    test_witch_safe_bite_keeps_public_card,
+    test_witch_recovery_does_not_return_already_paid_prize_to_pool,
+    test_witch_recovery_cap_preserves_collected_bonus,
+    test_witch_bonus_text_updates_when_late_balance_covers_shortfall,
+    test_witch_refund_retry_clears_pending_notice,
     test_witch_pool_commit_reads_back_after_save_error,
     test_witch_leaderboard_page_and_order,
     test_witch_leaderboard_appears_in_main_board,
