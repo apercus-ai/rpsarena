@@ -1181,12 +1181,13 @@ async def test_day_cut_retry_replays_trimmed_rows():
 
 async def test_cross_midnight_result_stays_out_of_closing_ranking():
     # 跨零点收尾的一桌算在第二天的数据里，但收尾赛季的奖池排名按边界前的
-    # 快照：本桌的 Elo 增量与计数器都不参与昨日结算排行。
-    token, _record = await fabricate([ALICE, BOB, CAROL])
+    # 快照：本桌的 Elo 增量与计数器都不参与昨日结算排行；从未参赛的玩家也
+    # 不会因为跨零点一桌被"收编"进收尾排名。
+    token, _record = await fabricate([ALICE, BOB, CAROL], stake=200)
     await cog.config.guild(guild).season.set(2)
     await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
     yesterday = rpsarena._beijing_day(time.time()) - 1
-    for member_id, rating, games in ((ALICE, 120, 11), (BOB, 100, 5), (CAROL, 0, 0)):
+    for member_id, rating, games in ((ALICE, 120, 11), (BOB, 100, 5)):
         member_cfg = base.member_conf(member_id)
         await member_cfg.rating.set(rating)
         await member_cfg.games.set(games)
@@ -1194,16 +1195,23 @@ async def test_cross_midnight_result_stays_out_of_closing_ranking():
         await member_cfg.losses.set(0)
         await member_cfg.season.set(2)
         await member_cfg.stat_day.set(yesterday)
+    # CAROL 从未参赛（season=0、stat_day=0），这桌是她本赛季唯一的一局。
 
     await cog._bridge_settle(guild, token, {BOB: 3, CAROL: 2, ALICE: 1})
 
-    # The table result itself lands in the new day's data.
+    # The table result itself lands in the new day's data — CAROL is enrolled
+    # with her first game, but that enrolment belongs to the new day only.
+    assert await base.member_conf(CAROL).season() == 2
+    assert await base.member_conf(CAROL).games() == 1
+    assert await base.member_conf(CAROL).rating() > 0
     assert await base.member_conf(BOB).rating() > await base.member_conf(ALICE).rating()
-    # The closing ranking works from the pre-boundary snapshots.
+    # The closing ranking works from the pre-boundary snapshots; CAROL's own
+    # empty-season stamp is photographed with her.
     final = (await base.state()).get("season_final") or {}
     assert final.get(str(ALICE), {}).get("rating") == 120
     assert final.get(str(BOB), {}).get("rating") == 100
     assert final.get(str(ALICE), {}).get("games") == 11
+    assert final.get(str(CAROL), {}).get("season") == 0
 
     # The settlement pays instantly, so the closing ranking is asserted on an
     # unpaid ledger: failing deposits keep the payout entries for the retry.
@@ -1222,7 +1230,8 @@ async def test_cross_midnight_result_stays_out_of_closing_ranking():
     payouts = data["payouts"]
     # ALICE ranks first on the snapshot (120), BOB second (100) — the Elo gain
     # from the cross-midnight table is not counted for the closing season.
-    # CAROL had no pre-boundary games and never enters the ranking.
+    # CAROL never played before midnight: her snapshot keeps her out even
+    # though the table itself stamped her into the season with a rating.
     assert [entry["id"] for entry in payouts] == [ALICE, BOB]
 
 

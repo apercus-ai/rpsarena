@@ -2010,7 +2010,10 @@ class RPSArena(commands.Cog):
             # settlement lands belongs to the new day. The closing season must
             # still rank on the pre-boundary record, so the first post-boundary
             # write of each participant snapshots it here (this match's Elo
-            # delta and counters stay out of the closing ranking).
+            # delta and counters stay out of the closing ranking). The row
+            # keeps the record's own season stamp: a member whose last write
+            # was an earlier season was not a participant before midnight, and
+            # this match must not enroll them into the closing ranking either.
             if int(data.get("season_end") or 0) != 0 and int(
                 data["season_end"]
             ) <= time.time():
@@ -2020,8 +2023,7 @@ class RPSArena(commands.Cog):
                     (loser_id, loser_data),
                 ):
                     if (
-                        int(member_data.get("season") or 0) == season
-                        and int(member_data.get("stat_day") or 0) != today
+                        int(member_data.get("stat_day") or 0) != today
                         and str(member_id) not in final
                     ):
                         final[str(member_id)] = {
@@ -2029,7 +2031,7 @@ class RPSArena(commands.Cog):
                             "games": _games_played(member_data, season),
                             "wins": int(member_data.get("wins") or 0),
                             "losses": int(member_data.get("losses") or 0),
-                            "season": season,
+                            "season": int(member_data.get("season") or 0),
                         }
                 if final != (data.get("season_final") or {}):
                     await cfg.season_final.set(final)
@@ -4318,18 +4320,18 @@ class RPSArena(commands.Cog):
                 }
                 trimmed = True
                 # The pre-boundary record is what the closing season must rank
-                # on; this table's own result stays in the new day's data.
-                if (
-                    season_due
-                    and int(member_data.get("season") or 0) == season
-                    and str(member_id) not in final_map
-                ):
+                # on; this table's own result stays in the new day's data. The
+                # snapshot keeps the record's own season stamp, so a member who
+                # never played the closing season (an older season's stamp, or
+                # a fresh 0) is photographed as the non-participant they were
+                # before midnight instead of being enrolled by this table.
+                if season_due and str(member_id) not in final_map:
                     snapshot[str(member_id)] = {
                         "rating": int(member_data.get("rating") or 0),
                         "games": _games_played(member_data, season),
                         "wins": int(member_data.get("wins") or 0),
                         "losses": int(member_data.get("losses") or 0),
-                        "season": season,
+                        "season": int(member_data.get("season") or 0),
                     }
             rows[member_id] = {
                 "games": games,
