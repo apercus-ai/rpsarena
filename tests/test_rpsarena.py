@@ -8394,11 +8394,14 @@ async def test_retired_revenge_dialog_is_greyed_out():
     await reset()
     rpsarena.REVENGE_TIMEOUT = 5.0
     # Season-style cleanup retires the offer before anyone presses a button.
-    _, dialog, _, _, _, _ = await open_revenge_offer()
+    loser_view, dialog, _, _, _, _ = await open_revenge_offer()
     assert dialog.is_finished() is False
     assert dialog.message is not None
     assert dialog.message.edits == 0
     assert all(child.disabled is False for child in dialog.children)
+    assert loser_view.is_finished() is False
+    assert all(child.disabled is False for child in loser_view.children)
+    grey_edits_before = loser_view.message.edits
     await cog._forget_revenges(guild.id)
     assert cog._revenges == {}
     # Retirement must disable the buttons and edit the message before stopping.
@@ -8408,6 +8411,12 @@ async def test_retired_revenge_dialog_is_greyed_out():
     assert all(child.disabled for child in dialog.children)
     assert dialog.message.edits == 1
     assert dialog.message.view is dialog
+    # The loser's popup (with the 取消复仇 button) is greyed the same way; the
+    # flip already edited it, so count relative to the pre-retirement state.
+    assert loser_view.is_finished() is True
+    assert all(child.disabled for child in loser_view.children)
+    assert loser_view.message.edits == grey_edits_before + 1
+    assert loser_view.message.view is loser_view
 
 
 async def test_stale_dialog_cannot_touch_new_offer():

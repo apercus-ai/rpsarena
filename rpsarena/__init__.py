@@ -727,6 +727,7 @@ class RPSArena(commands.Cog):
             bridge_tables={},
             witch_table={},
             message_ttl=DEFAULT_TTL,
+            season_final={},
         )
         self.config.register_member(
             rating=START_RATING,
@@ -1074,8 +1075,9 @@ class RPSArena(commands.Cog):
         # A retired offer kills its dialog: a stale button must never answer a
         # newer offer that reused the key.
         await self._retire_dialog(offer.get("response_view"))
-        # The loser's 取消复仇 button dies with the offer as well.
-        self._discard_view(offer.get("result_view"))
+        # The loser's 取消复仇 button dies with the offer as well — greyed like
+        # the dialog above, so 赛季结算/关闭天梯 leaves no live button behind.
+        await self._retire_dialog(offer.get("result_view"))
 
     async def _forget_revenges(self, guild_id: int) -> None:
         for key in [key for key in self._revenges if key[0] == guild_id]:
@@ -2004,6 +2006,33 @@ class RPSArena(commands.Cog):
                     "pool": int(fresh.get("pool") or 0) + fee,
                 }
             )
+            # A match finishing after the season boundary but before the
+            # settlement lands belongs to the new day. The closing season must
+            # still rank on the pre-boundary record, so the first post-boundary
+            # write of each participant snapshots it here (this match's Elo
+            # delta and counters stay out of the closing ranking).
+            if int(data.get("season_end") or 0) != 0 and int(
+                data["season_end"]
+            ) <= time.time():
+                final = dict(data.get("season_final") or {})
+                for member_id, member_data in (
+                    (winner_id, winner_data),
+                    (loser_id, loser_data),
+                ):
+                    if (
+                        int(member_data.get("season") or 0) == season
+                        and int(member_data.get("stat_day") or 0) != today
+                        and str(member_id) not in final
+                    ):
+                        final[str(member_id)] = {
+                            "rating": int(member_data.get("rating") or 0),
+                            "games": _games_played(member_data, season),
+                            "wins": int(member_data.get("wins") or 0),
+                            "losses": int(member_data.get("losses") or 0),
+                            "season": season,
+                        }
+                if final != (data.get("season_final") or {}):
+                    await cfg.season_final.set(final)
             # Only the ladder keys are written: a whole-group write from these reads would
             # revert claim_day and anything else written while the match was running.
             # wins/losses/games carry their freshly computed day values, so a day
@@ -4258,15 +4287,21 @@ class RPSArena(commands.Cog):
             }
         season = int(verdict.get("season") or 0)
         today = _beijing_day(time.time())
+        # Pass 1 computes every member's effective row. The row holds the absolute
+        # values as of the verdict, but only a member already written today may
+        # keep them: otherwise the replay would resurface an earlier day's
+        # counters, so the stale base is cut and this table lands as the day's
+        # first game (a bridge table adds exactly one game and never a win or a
+        # loss). The cut values are rewritten into the verdict row itself.
+        season_end = int(await cfg.season_end() or 0)
+        season_due = season_end != 0 and season_end <= time.time()
+        final_map = dict(await cfg.season_final() or {})
+        rows = {}
+        snapshot = {}
+        trimmed = False
         for member_id, row in (verdict.get("ratings") or {}).items():
-            member_cfg = self.config.member_from_ids(guild.id, int(member_id))
-            member_data = await member_cfg.all()
+            member_data = await self.config.member_from_ids(guild.id, int(member_id)).all()
             member_day = int(member_data.get("stat_day") or 0)
-            # The row holds the absolute values as of the verdict, but only a member
-            # already written today may keep them: otherwise the replay would
-            # resurface an earlier day's counters, so the stale base is cut and
-            # this table lands as the day's first game (a bridge table adds
-            # exactly one game and never a win or a loss).
             if member_day == today:
                 games = int(row.get("games") or 0)
                 wins = int(row.get("wins") or 0)
@@ -4275,12 +4310,56 @@ class RPSArena(commands.Cog):
                 games = 1 if int(row.get("games") or 0) else 0
                 wins = 0
                 losses = 0
-            await member_cfg.rating.set(int(row.get("rating") or 0))
-            await member_cfg.games.set(games)
-            await member_cfg.wins.set(wins)
-            await member_cfg.losses.set(losses)
+                verdict["ratings"][member_id] = {
+                    **row,
+                    "games": games,
+                    "wins": wins,
+                    "losses": losses,
+                }
+                trimmed = True
+                # The pre-boundary record is what the closing season must rank
+                # on; this table's own result stays in the new day's data.
+                if (
+                    season_due
+                    and int(member_data.get("season") or 0) == season
+                    and str(member_id) not in final_map
+                ):
+                    snapshot[str(member_id)] = {
+                        "rating": int(member_data.get("rating") or 0),
+                        "games": _games_played(member_data, season),
+                        "wins": int(member_data.get("wins") or 0),
+                        "losses": int(member_data.get("losses") or 0),
+                        "season": season,
+                    }
+            rows[member_id] = {
+                "games": games,
+                "wins": wins,
+                "losses": losses,
+                "cut": member_day != today,
+            }
+        # Persist the rewritten rows before any member key is touched: pass 2
+        # replays exactly these values, so a commit interrupted anywhere (payout
+        # left unpaid, process killed mid-writes) re-reads the same absolute
+        # rows on retry and the day cut stays idempotent.
+        if trimmed:
+            tables = dict(await cfg.bridge_tables() or {})
+            if tables.get(token) is not None:
+                tables[token] = {**tables[token], "verdict": verdict}
+                await cfg.bridge_tables.set(tables)
+        if snapshot:
+            final_map.update(snapshot)
+            await cfg.season_final.set(final_map)
+        # Pass 2 applies the effective rows computed above.
+        for member_id, row in rows.items():
+            member_cfg = self.config.member_from_ids(guild.id, int(member_id))
+            await member_cfg.rating.set(
+                int(verdict["ratings"][member_id].get("rating") or 0)
+            )
+            await member_cfg.games.set(row["games"])
+            await member_cfg.wins.set(row["wins"])
+            await member_cfg.losses.set(row["losses"])
             await member_cfg.season.set(season)
-            if member_day != today:
+            if row["cut"]:
                 await member_cfg.stat_day.set(today)
         text = str(record.get("text") or verdict.get("text") or "")
         if not record.get("committed"):
@@ -5058,6 +5137,16 @@ class RPSArena(commands.Cog):
                 scheduled = {code for _, _, code, _ in deliveries}
                 payouts = []
                 members = await self.config.all_members(guild)
+                final_map = data.get("season_final") or {}
+                if final_map:
+                    # A participant written after the boundary ranks on the
+                    # snapshot taken before their first post-boundary write, so
+                    # matches that crossed midnight stay out of the closing
+                    # season's ranking; their results live in the new season.
+                    members = {
+                        member_id: final_map.get(str(int(member_id))) or row
+                        for member_id, row in members.items()
+                    }
                 for index, row in enumerate(_standings(members, season)[: len(PRIZES)]):
                     rank = index + 1
                     amount = pool * PRIZES[index] // 100
@@ -5097,6 +5186,9 @@ class RPSArena(commands.Cog):
                         "payouts": payouts,
                         # An open challenge belongs to the season it was made in.
                         "pending": {},
+                        # The closing ranking is done: the boundary snapshots go
+                        # with the season they were taken for.
+                        "season_final": {},
                     }
                 )
                 self._forget_challenges(guild.id)

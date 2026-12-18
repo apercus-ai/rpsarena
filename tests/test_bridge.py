@@ -1133,6 +1133,99 @@ async def test_bridge_commit_cuts_yesterday_counters():
         assert await member_cfg.stat_day() == today
 
 
+async def test_day_cut_retry_replays_trimmed_rows():
+    # 首次提交在日切裁剪后中断（奖池台账已入但支付未清），重试必须回放持久化
+    # 到 verdict 里的裁剪行，而不是把昨日快照复活成当日绝对战绩。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(100)
+        await member_cfg.games.set(5)
+        await member_cfg.wins.set(3)
+        await member_cfg.losses.set(2)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+
+    real_pay = cog._pay_payouts
+
+    async def stalled_pay(pay_guild, entries):
+        return [], [], [], False
+
+    cog._pay_payouts = stalled_pay
+    try:
+        await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    finally:
+        cog._pay_payouts = real_pay
+
+    # First pass cut the counters and stamped today; the table stays uncleared.
+    today = rpsarena._beijing_day(time.time())
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        assert await member_cfg.games() == 1
+        assert await member_cfg.wins() == 0
+        assert await member_cfg.losses() == 0
+        assert await member_cfg.stat_day() == today
+
+    await cog._bridge_recover_guild(guild)
+    # Recovery replayed the persisted trimmed rows: still today's 1 game.
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        assert await member_cfg.games() == 1
+        assert await member_cfg.wins() == 0
+        assert await member_cfg.losses() == 0
+        assert await member_cfg.stat_day() == today
+    assert await tables() == {}
+
+
+async def test_cross_midnight_result_stays_out_of_closing_ranking():
+    # 跨零点收尾的一桌算在第二天的数据里，但收尾赛季的奖池排名按边界前的
+    # 快照：本桌的 Elo 增量与计数器都不参与昨日结算排行。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id, rating, games in ((ALICE, 120, 11), (BOB, 100, 5), (CAROL, 0, 0)):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(rating)
+        await member_cfg.games.set(games)
+        await member_cfg.wins.set(0)
+        await member_cfg.losses.set(0)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+
+    await cog._bridge_settle(guild, token, {BOB: 3, CAROL: 2, ALICE: 1})
+
+    # The table result itself lands in the new day's data.
+    assert await base.member_conf(BOB).rating() > await base.member_conf(ALICE).rating()
+    # The closing ranking works from the pre-boundary snapshots.
+    final = (await base.state()).get("season_final") or {}
+    assert final.get(str(ALICE), {}).get("rating") == 120
+    assert final.get(str(BOB), {}).get("rating") == 100
+    assert final.get(str(ALICE), {}).get("games") == 11
+
+    # The settlement pays instantly, so the closing ranking is asserted on an
+    # unpaid ledger: failing deposits keep the payout entries for the retry.
+    real_deposit = base.bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("deposit down")
+
+    base.bank.deposit_credits = deposit
+    try:
+        assert await cog._settle_season(guild) is True
+    finally:
+        base.bank.deposit_credits = real_deposit
+    data = await base.state()
+    assert data.get("season_final") == {}
+    payouts = data["payouts"]
+    # ALICE ranks first on the snapshot (120), BOB second (100) — the Elo gain
+    # from the cross-midnight table is not counted for the closing season.
+    # CAROL had no pre-boundary games and never enters the ranking.
+    assert [entry["id"] for entry in payouts] == [ALICE, BOB]
+
+
 async def test_payout_cap_note_is_written_to_the_card():
     token, _record = await fabricate([ALICE, BOB, CAROL])
     card = base.FakeMessage(base.MESSAGE_ID + 20)
@@ -2129,6 +2222,8 @@ TESTS = (
     test_settlement_replays_absolute_elo_over_existing_rps_stats,
     test_first_bridge_of_season_resets_old_wins_and_losses,
     test_bridge_commit_cuts_yesterday_counters,
+    test_day_cut_retry_replays_trimmed_rows,
+    test_cross_midnight_result_stays_out_of_closing_ranking,
     test_payout_cap_note_is_written_to_the_card,
     test_final_panel_send_failure_falls_back_to_card_text,
     test_five_player_split_games_increment_and_elo,
