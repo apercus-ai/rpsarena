@@ -284,14 +284,14 @@ class WitchPoisonView(discord.ui.View):
         self.stop()
         # 念念 is the witch hosting the table; this message stays private so the
         # other guest never learns which peach was poisoned. Drop the 1-9
-        # buttons and let the short confirmation clear itself.
+        # buttons and let the confirmation clear itself after 30 seconds.
         await interaction.edit_original_response(
             content=f"念念给 {number} 号桃下了毒，别让对家看见。",
             view=None,
         )
         if self.message is not None:
             await self.cog._ttl_ephemeral(
-                interaction, self.message, ttl=rpsarena.WITCH_HINT_TTL
+                interaction, self.message, ttl=rpsarena.WITCH_CONFIRM_TTL
             )
 
     def _callback(self, number: int):
