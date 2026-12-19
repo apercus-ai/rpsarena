@@ -80,6 +80,7 @@ WITCH_WAIT = 300
 WITCH_POISON_TIMEOUT = 60.0
 WITCH_TURN_TIMEOUT = 60.0
 WITCH_HINT_TTL = 8
+WITCH_CONFIRM_TTL = 30
 
 
 def _decide(a: str, b: str) -> str:
@@ -94,6 +95,13 @@ def _tier(rating: int) -> str:
         if rating >= threshold:
             return name
     return "青铜"
+
+
+def _elo_pair(winner_rating: int, loser_rating: int) -> Tuple[int, int]:
+    """Return (winner, loser) ratings after one 1v1 Elo result."""
+    expected = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
+    delta = max(1, round(K_FACTOR * (1 - expected)))
+    return winner_rating + delta, max(0, loser_rating - delta)
 
 
 def _beijing_day(ts: float) -> int:
@@ -161,9 +169,21 @@ def _player_busy(data: dict, player_id: int) -> bool:
         for record in (data.get("matches") or {}).values()
     ):
         return True
-    return any(
+    if any(
         player_id in (int(other or 0) for other in (table.get("players") or []))
         for table in (data.get("bridge_tables") or {}).values()
+    ):
+        return True
+    # A finished witch table stays stored until settlement and the result card
+    # are done. Keep both guests blocked until then so a retried ladder write
+    # cannot overwrite a later RPS or bridge result.
+    witch_table = data.get("witch_table") or {}
+    return (
+        str(witch_table.get("state") or "") == "finished"
+        and any(
+            int(other or 0) == player_id
+            for other in (witch_table.get("players") or [])
+        )
     )
 
 
@@ -746,6 +766,9 @@ class RPSArena(commands.Cog):
         # re-arms the timer; followup deletions are fire-and-forget.
         self._ttl_tasks: Dict[int, asyncio.Task] = {}
         self._ttl_followups: set = set()
+        # Ephemeral handles are keyed by message id (or object identity when a
+        # test handle has no id) so a later TTL replaces the old cleanup timer.
+        self._ttl_ephemeral_tasks: Dict[tuple, asyncio.Task] = {}
         self._delivering = False
         self._unloaded = False
 
@@ -927,6 +950,9 @@ class RPSArena(commands.Cog):
         for task in list(self._ttl_tasks.values()):
             task.cancel()
         self._ttl_tasks.clear()
+        for task in list(self._ttl_ephemeral_tasks.values()):
+            task.cancel()
+        self._ttl_ephemeral_tasks.clear()
         if self._recovery_task is not None:
             self._recovery_task.cancel()
         if self._season_task is not None:
@@ -1125,6 +1151,13 @@ class RPSArena(commands.Cog):
             if self._ttl_tasks.get(message.id) is asyncio.current_task():
                 self._ttl_tasks.pop(message.id, None)
 
+    @staticmethod
+    def _ttl_handle_key(handle) -> Optional[tuple]:
+        if handle is None:
+            return None
+        message_id = getattr(handle, "id", 0)
+        return ("ephemeral", int(message_id) if message_id else id(handle))
+
     async def _ttl_ephemeral(
         self,
         interaction: discord.Interaction,
@@ -1134,7 +1167,13 @@ class RPSArena(commands.Cog):
     ) -> None:
         """Delete an ephemeral message after the TTL. Ephemeral cleanup rides the
         interaction webhook, so it stops working once the token expires; a miss is fine.
-        A caller may pass a shorter ttl; the guild's 0 (disabled) setting still wins."""
+        A caller may pass a shorter ttl; the guild's 0 (disabled) setting still wins.
+        Re-arming the same handle replaces its previous timer instead of racing it."""
+        key = self._ttl_handle_key(handle)
+        if key is not None:
+            previous = self._ttl_ephemeral_tasks.pop(key, None)
+            if previous is not None and previous is not asyncio.current_task():
+                previous.cancel()
         guild = getattr(interaction, "guild", None)
         configured = await self._guild_ttl(guild)
         if configured <= 0:
@@ -1143,6 +1182,14 @@ class RPSArena(commands.Cog):
         task = asyncio.create_task(
             self._ttl_ephemeral_sweep(interaction, handle, delay)
         )
+        if key is not None:
+            self._ttl_ephemeral_tasks[key] = task
+
+            def forget(done, key=key, task=task) -> None:
+                if self._ttl_ephemeral_tasks.get(key) is task:
+                    self._ttl_ephemeral_tasks.pop(key, None)
+
+            task.add_done_callback(forget)
         self._ttl_followups.add(task)
         task.add_done_callback(self._ttl_followups.discard)
 
@@ -1862,9 +1909,8 @@ class RPSArena(commands.Cog):
             if int(loser_data.get("season") or 0) != season:
                 loser_rating = START_RATING
                 loser_losses = 0
-            expected = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
-            delta = max(1, round(K_FACTOR * (1 - expected)))
-            loser_new = max(0, loser_rating - delta)
+            winner_new, loser_new = _elo_pair(winner_rating, loser_rating)
+            delta = winner_new - winner_rating
             currency = await bank.get_currency_name(guild)
             ratings = f"<@{winner_id}> +{delta} 分，<@{loser_id}> {loser_new - loser_rating} 分"
             final = f"{result}，赢得 {prize} {currency}，{fee} 进入奖池。 {ratings}"
@@ -1891,7 +1937,7 @@ class RPSArena(commands.Cog):
             )
             # Only the ladder keys are written: a whole-group write from these reads would
             # revert claim_day and anything else written while the match was running.
-            await winner_cfg.rating.set(winner_rating + delta)
+            await winner_cfg.rating.set(winner_new)
             await winner_cfg.wins.set(winner_wins + 1)
             await winner_cfg.games.set(winner_games + 1)
             await winner_cfg.season.set(season)
@@ -2042,7 +2088,7 @@ class RPSArena(commands.Cog):
         elif page == "witch":
             embed = _hub_embed(
                 f"两人一桌，每人押 {WITCH_STAKE} 桃贝；9 颗编号桃子；各自私密下毒，"
-                "轮流吃桃，吃到毒桃的人输；赢家拿 90，10 进奖池。",
+                "轮流吃桃，吃到毒桃的人输；赢家拿 90，10 进奖池，胜负计入天梯积分。",
                 "黑暗决斗 · 二桃杀三士",
             )
             view = HubWitchView(self, user_id, panel_id)
@@ -4803,7 +4849,10 @@ class RPSArena(commands.Cog):
             if self._delivering:
                 return False
             data = await cfg.all()
-            if data.get("matches") or data.get("bridge_tables"):
+            if data.get("witch_table") and not self._witch_for_guild(guild.id)[0]:
+                if await self._witch_retry_orphan_locked(guild, data):
+                    data = await cfg.all()
+            if data.get("matches") or data.get("bridge_tables") or data.get("witch_table"):
                 return False
             if data.get("payouts"):
                 paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
@@ -4947,9 +4996,22 @@ class RPSArena(commands.Cog):
                 # live table is never cancelled just because the timer ran.
                 await self._bridge_tick_recover(guild)
                 data = await self.config.guild_from_id(guild_id).all()
+            if data.get("witch_table"):
+                guild = self.bot.get_guild(guild_id)
+                if guild is None:
+                    continue
+                # Retry a terminal or orphaned witch record so a long outage does
+                # not block the players or the daily season forever; a live table
+                # stays protected.
+                await self._witch_tick_recover(guild)
+                data = await self.config.guild_from_id(guild_id).all()
             if not int(data.get("channel_id") or 0) or not int(data.get("message_id") or 0):
                 continue
-            if data.get("matches") or data.get("bridge_tables"):
+            if (
+                data.get("matches")
+                or data.get("bridge_tables")
+                or data.get("witch_table")
+            ):
                 continue  # the settlement happens after every match and table ends
             season_end = int(data.get("season_end") or 0)
             if not data.get("payouts") and not (season_end and season_end <= current):
@@ -5422,6 +5484,7 @@ class RPSArena(commands.Cog):
         )
         winner_data = await self.config.member_from_ids(guild.id, winner).all()
         loser_data = await self.config.member_from_ids(guild.id, loser).all()
+        season = int(await self.config.guild(guild).season() or 0)
         loser_win_streak = int(loser_data.get("witch_win_streak") or 0)
         winner_loss_streak = int(winner_data.get("witch_loss_streak") or 0)
         ended, comeback = witch.streak_bonus(loser_win_streak, winner_loss_streak)
@@ -5456,9 +5519,45 @@ class RPSArena(commands.Cog):
                 "best_win_streak": l_best,
             },
         }
+        winner_rating = int(winner_data.get("rating") or 0)
+        winner_wins = int(winner_data.get("wins") or 0)
+        winner_losses = int(winner_data.get("losses") or 0)
+        winner_games = _games_played(winner_data, season)
+        if int(winner_data.get("season") or 0) != season:
+            winner_rating = START_RATING
+            winner_wins = 0
+            winner_losses = 0
+            winner_games = 0
+        loser_rating = int(loser_data.get("rating") or 0)
+        loser_wins = int(loser_data.get("wins") or 0)
+        loser_losses = int(loser_data.get("losses") or 0)
+        loser_games = _games_played(loser_data, season)
+        if int(loser_data.get("season") or 0) != season:
+            loser_rating = START_RATING
+            loser_wins = 0
+            loser_losses = 0
+            loser_games = 0
+        winner_new, loser_new = _elo_pair(winner_rating, loser_rating)
+        rating_delta = winner_new - winner_rating
+        ratings = {
+            str(winner): {
+                "rating": winner_new,
+                "games": winner_games + 1,
+                "wins": winner_wins + 1,
+                "losses": winner_losses,
+            },
+            str(loser): {
+                "rating": loser_new,
+                "games": loser_games + 1,
+                "wins": loser_wins,
+                "losses": loser_losses + 1,
+            },
+        }
         text = (
             f"{prefix}毒桃宴散场 · 胜者 <@{winner}> ／ 中毒者 <@{loser}> · 请自罚一杯。\n"
-            f"胜者获得 {prize} {currency}，{fee} {currency} 进入奖池。"
+            f"胜者获得 {prize} {currency}，{fee} {currency} 进入奖池。\n"
+            f"天梯积分：<@{winner}> +{rating_delta} 分，"
+            f"<@{loser}> {loser_new - loser_rating} 分。"
         )
         if ended:
             text += (
@@ -5498,6 +5597,9 @@ class RPSArena(commands.Cog):
             "loser_before": loser_balance,
             "pool_return": 0,
             "pool_returned": False,
+            "season": season,
+            "ratings": ratings,
+            "ladder_applied": False,
             "stats": stats,
         }
 
@@ -5530,6 +5632,28 @@ class RPSArena(commands.Cog):
                     guild.id,
                 )
                 return False
+        if not verdict.get("ladder_applied"):
+            season = int(verdict.get("season") or 0)
+            for member_id, row in (verdict.get("ratings") or {}).items():
+                member_cfg = self.config.member_from_ids(guild.id, int(member_id))
+                try:
+                    await member_cfg.rating.set(int(row.get("rating") or 0))
+                    await member_cfg.games.set(int(row.get("games") or 0))
+                    await member_cfg.wins.set(int(row.get("wins") or 0))
+                    await member_cfg.losses.set(int(row.get("losses") or 0))
+                    await member_cfg.season.set(season)
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not save the witch ladder stats for %s in guild %s",
+                        member_id,
+                        guild.id,
+                    )
+                    return False
+            verdict["ladder_applied"] = True
+            if not await self._witch_persist(guild, record):
+                verdict["ladder_applied"] = False
+                return False
+
         async def advance_pool(extra: int, flags: dict) -> bool:
             try:
                 fresh = await cfg.all()
@@ -6104,6 +6228,29 @@ class RPSArena(commands.Cog):
         self._witch_retry_tasks.add(task)
         task.add_done_callback(self._witch_retry_tasks.discard)
 
+    async def _witch_tick_recover(self, guild: discord.Guild) -> None:
+        """Retry a stored witch table during each season tick.
+
+        A live in-memory table keeps waiting for its game to finish. A finished
+        table whose settlement or card delivery failed is retried here so a long
+        bank or Discord outage cannot block both players or the daily season."""
+        try:
+            async with self._lock(guild):
+                if self._unloaded:
+                    return
+                data = await self.config.guild(guild).all()
+                if not data.get("witch_table"):
+                    return
+                if self._witch_for_guild(guild.id)[0]:
+                    return
+                await self._witch_retry_orphan_locked(guild, data)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "rpsarena: could not retry the witch table in guild %s", guild.id
+            )
+
     async def _witch_retry_orphan(self, guild: discord.Guild) -> None:
         try:
             for delay in (1.0, 3.0, 10.0):
@@ -6488,6 +6635,10 @@ class RPSArena(commands.Cog):
                         reply = "毒桃宴记录暂时清理不掉，请稍后再试。"
                     elif data.get("witch_table") or live_token:
                         reply = "已有毒桃宴，请先等它结束。"
+                    elif int(data.get("season_end") or 0) and int(
+                        data["season_end"]
+                    ) <= time.time():
+                        reply = "赛季结算中，请稍后再设宴。"
                     elif _bridge_busy(data, user_id):
                         reply = "你已有对局正在进行，无法设宴。"
                     elif self._revenge_busy(guild.id, user_id):
@@ -6641,6 +6792,10 @@ class RPSArena(commands.Cog):
                             guild, found_token, "毒桃宴无人赴宴，已撤席。"
                         )
                         reply = "毒桃宴无人赴宴，已撤席。"
+                    elif int(data.get("season_end") or 0) and int(
+                        data["season_end"]
+                    ) <= time.time():
+                        reply = "赛季结算中，请稍后再赴宴。"
                     elif user_id == int(table.get("host_id") or 0):
                         reply = "不能赴自己的宴。"
                     elif user_id in [
@@ -6978,7 +7133,7 @@ class RPSArena(commands.Cog):
                     )
                     if picker_interaction is not None:
                         await self._ttl_ephemeral(
-                            picker_interaction, handle, ttl=WITCH_HINT_TTL
+                            picker_interaction, handle, ttl=WITCH_CONFIRM_TTL
                         )
                 await self._witch_maybe_start_locked(guild, token)
         except asyncio.CancelledError:
@@ -7414,6 +7569,30 @@ class RPSArena(commands.Cog):
             self._temp_views.discard(view)
             view.stop()
             await self._reply(interaction, "无法打开黑暗决斗面板，请重试。")
+
+    @commands.hybrid_command(name="桃桃币")
+    @commands.guild_only()
+    async def 桃桃币(self, ctx: commands.Context) -> None:
+        """查看自己当前有多少桃桃币。"""
+        if ctx.interaction is None:
+            await ctx.send("请使用斜杠命令 /桃桃币。")
+            return
+        interaction = ctx.interaction
+        guild = interaction.guild
+        if guild is None:
+            await self._reply(interaction, "只能在服务器中使用。")
+            return
+        try:
+            currency = await bank.get_currency_name(guild)
+            balance = int(await bank.get_balance(interaction.user))
+        except Exception:
+            log.exception(
+                "rpsarena: could not read the balance for %s", interaction.user.id
+            )
+            await self._reply(interaction, "暂时无法读取余额，请稍后再试。")
+            return
+        text = f"你现在有 {balance} {currency}。"
+        await self._reply(interaction, text)
 
     @commands.hybrid_group(name="二桃杀三士", invoke_without_command=True)
     @commands.guild_only()
