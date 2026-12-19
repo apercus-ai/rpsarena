@@ -260,6 +260,83 @@ async def fabricate(players, *, state="playing", balances=None, **fields):
     return token, record
 
 
+class ReadOnly:
+    """A config group whose every write fails, as if the process died
+    mid-write. Reads still go through."""
+
+    def __init__(self, group):
+        self._group = group
+
+    def __getattr__(self, name):
+        attribute = getattr(self._group, name)
+        # A bound method (all()) is a read; anything else is a sub-group
+        # such as rating, whose own set has to fail as well.
+        return attribute if inspect.ismethod(attribute) else ReadOnly(attribute)
+
+    async def set(self, *args, **kwargs):
+        raise RuntimeError("storage down")
+
+
+class NoCommitWrite:
+    """The guild group with its whole-group write failing: the commit write
+    (fee, payout rows, committed mark) dies as if the process was killed
+    right before it landed. Sub-group reads and writes still go through."""
+
+    def __init__(self, group):
+        self._group = group
+
+    def __getattr__(self, name):
+        return getattr(self._group, name)
+
+    async def set(self, *args, **kwargs):
+        raise RuntimeError("storage down")
+
+
+async def settle_interrupted(token, member_id, scores):
+    """Settle a table with every write to one member's record failing: the
+    commit stops between that member's seat and the next one."""
+    real_from_ids = cog.config.member_from_ids
+
+    def from_ids(guild_id, wanted):
+        group = real_from_ids(guild_id, wanted)
+        return ReadOnly(group) if wanted == member_id else group
+
+    cog.config.member_from_ids = from_ids
+    try:
+        await cog._bridge_settle(guild, token, scores)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the interrupted commit must raise")
+    finally:
+        cog.config.member_from_ids = real_from_ids
+
+
+async def seed_ladder(rows, season, stat_day):
+    """rating, games and the stamps on members who played the season."""
+    for member_id, rating, games in rows:
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(rating)
+        await member_cfg.games.set(games)
+        await member_cfg.wins.set(0)
+        await member_cfg.losses.set(0)
+        await member_cfg.season.set(season)
+        await member_cfg.stat_day.set(stat_day)
+
+
+async def ladder_record(member_id):
+    """The ladder keys of one member as a tuple, stamps included."""
+    member_cfg = base.member_conf(member_id)
+    return (
+        await member_cfg.rating(),
+        await member_cfg.games(),
+        await member_cfg.wins(),
+        await member_cfg.losses(),
+        await member_cfg.season(),
+        await member_cfg.stat_day(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Opening, joining, money and exclusion
 # ---------------------------------------------------------------------------
@@ -1057,6 +1134,8 @@ async def test_settlement_replays_absolute_elo_over_existing_rps_stats():
         await member_cfg.wins.set(wins)
         await member_cfg.losses.set(losses)
         await member_cfg.season.set(2)
+        # The seeded stats are this season's, so they carry today's day mark.
+        await member_cfg.stat_day.set(rpsarena._beijing_day(time.time()))
     await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
     assert await tables() == {}
     # Absolute Elo from the existing season ratings, not a relative bump.
@@ -1102,6 +1181,481 @@ async def test_first_bridge_of_season_resets_old_wins_and_losses():
     assert await base.member_conf(ALICE).rating() == 12
     assert await base.member_conf(BOB).rating() == 0
     assert await base.member_conf(CAROL).rating() == 0
+
+
+async def test_bridge_commit_cuts_yesterday_counters():
+    # 结算落地前赛季号不动，昨天的绝对快照不得在今天复活成当日战绩：
+    # 提交时把旧日计数器清零，这一桌按当日第一局落账。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(100)
+        await member_cfg.games.set(5)
+        await member_cfg.wins.set(3)
+        await member_cfg.losses.set(2)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+
+    await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+
+    today = rpsarena._beijing_day(time.time())
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        assert await member_cfg.season() == 2
+        assert await member_cfg.games() == 1
+        assert await member_cfg.wins() == 0
+        assert await member_cfg.losses() == 0
+        assert await member_cfg.stat_day() == today
+
+
+async def test_day_cut_retry_replays_trimmed_rows():
+    # 首次提交在日切裁剪并写完成员记录之后、落账写入之前被杀，重试时成员记录已是
+    # "今天写过"：必须回放持久化到 verdict 里的裁剪行，而不是把昨日快照复活成当日
+    # 绝对战绩。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(100)
+        await member_cfg.games.set(5)
+        await member_cfg.wins.set(3)
+        await member_cfg.losses.set(2)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+
+    real_guild = cog.config.guild
+    cog.config.guild = lambda target: NoCommitWrite(real_guild(target))
+    try:
+        await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the interrupted commit must raise")
+    finally:
+        cog.config.guild = real_guild
+
+    # The first pass cut the counters, stamped today and wrote every seat; the
+    # commit write never landed, so the table is still uncommitted and owes
+    # its fee and payout rows.
+    today = rpsarena._beijing_day(time.time())
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        assert await member_cfg.games() == 1
+        assert await member_cfg.wins() == 0
+        assert await member_cfg.losses() == 0
+        assert await member_cfg.stat_day() == today
+    record = (await tables())[token]
+    assert not record.get("committed")
+    assert record["verdict"]["ratings"][str(ALICE)]["games"] == 1
+    assert (await base.state())["payouts"] == []
+
+    await cog._bridge_recover_guild(guild)
+    # Recovery replayed the persisted trimmed rows: still today's 1 game, and
+    # the commit write landed exactly once.
+    for member_id in (ALICE, BOB, CAROL):
+        member_cfg = base.member_conf(member_id)
+        assert await member_cfg.games() == 1
+        assert await member_cfg.wins() == 0
+        assert await member_cfg.losses() == 0
+        assert await member_cfg.stat_day() == today
+    assert await tables() == {}
+    data = await base.state()
+    assert data["payouts"] == []
+    assert data["pool"] == 7  # fee and leftover landed once
+    assert await base.balance(ALICE) == 980 + 32
+    assert await base.balance(BOB) == 980 + 21
+    assert await base.balance(CAROL) == 980
+
+
+async def test_cross_midnight_result_stays_out_of_closing_ranking():
+    # 零点后才出结果的一桌算新赛季的数据：积分从 0 分起算、盖上新赛季的赛季号；
+    # 收尾赛季的奖池排名按边界前的快照，本桌的 Elo 与计数器都不参与昨日结算
+    # 排行；从未参赛的玩家也不会因为跨零点一桌被"收编"进收尾排名。
+    token, _record = await fabricate([ALICE, BOB, CAROL], stake=200)
+    await cog.config.guild(guild).season.set(2)
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id, rating, games in ((ALICE, 120, 11), (BOB, 100, 5)):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(rating)
+        await member_cfg.games.set(games)
+        await member_cfg.wins.set(0)
+        await member_cfg.losses.set(0)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+    # CAROL 从未参赛（season=0、stat_day=0），这桌是她唯一的一局。
+
+    await cog._bridge_settle(guild, token, {BOB: 3, CAROL: 2, ALICE: 1})
+
+    # The table is the next season's first game for every seat, rated from the
+    # starting ratings: BOB scored most, ALICE least. The season number itself
+    # waits for the settlement.
+    for member_id in (ALICE, BOB, CAROL):
+        assert await base.member_conf(member_id).season() == 3
+        assert await base.member_conf(member_id).games() == 1
+    assert await base.member_conf(BOB).rating() == 12
+    assert await base.member_conf(CAROL).rating() == 0
+    assert await base.member_conf(ALICE).rating() == 0
+    # The closing ranking works from the pre-boundary snapshots; CAROL's own
+    # empty-season stamp is photographed with her.
+    final = (await base.state()).get("season_final") or {}
+    assert final.get(str(ALICE), {}).get("rating") == 120
+    assert final.get(str(BOB), {}).get("rating") == 100
+    assert final.get(str(ALICE), {}).get("games") == 11
+    assert final.get(str(CAROL), {}).get("season") == 0
+
+    # The settlement pays instantly, so the closing ranking is asserted on an
+    # unpaid ledger: failing deposits keep the payout entries for the retry.
+    real_deposit = base.bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("deposit down")
+
+    base.bank.deposit_credits = deposit
+    try:
+        assert await cog._settle_season(guild) is True
+    finally:
+        base.bank.deposit_credits = real_deposit
+    data = await base.state()
+    assert data["season"] == 3
+    assert data.get("season_final") == {}
+    payouts = data["payouts"]
+    # ALICE ranks first on the snapshot (120), BOB second (100) — the Elo gain
+    # from the cross-midnight table is not counted for the closing season.
+    # CAROL never played before midnight: her snapshot keeps her out even
+    # though the table itself gave her a first game.
+    assert [entry["id"] for entry in payouts] == [ALICE, BOB]
+
+    # The settled season is the one the table was stamped for: the board and
+    # the profile page keep the cross-midnight table.
+    rows = rpsarena._standings(await cog.config.all_members(guild), 3)
+    assert [(row[0], row[1], row[4]) for row in rows] == [
+        (BOB, 12, 1),
+        (ALICE, 0, 1),
+        (CAROL, 0, 1),
+    ]
+    text = await cog._record_text(guild, members[BOB])
+    assert "本赛季积分 12 分（青铜），1 局 0 胜 0 负。" in text
+    text = await cog._record_text(guild, members[CAROL])
+    assert "本赛季积分 0 分（青铜），1 局 0 胜 0 负。" in text
+
+    # The next table of the new season continues from it instead of starting
+    # over: BOB is rated from the 12 the cross-midnight table gave him, and a
+    # reset record would have left him at 0.
+    second = {**_record, "token": "second"}
+    await cog.config.guild(guild).bridge_tables.set({"second": second})
+    await cog._bridge_settle(guild, "second", {ALICE: 3, BOB: 2, CAROL: 1})
+    assert await tables() == {}
+    assert rules.elo_ratings([0, 12, 0], [3, 2, 1]) == [12, 12, 0]
+    for member_id in (ALICE, BOB, CAROL):
+        assert await base.member_conf(member_id).season() == 3
+        assert await base.member_conf(member_id).games() == 2
+    assert await base.member_conf(BOB).rating() == 12
+    assert await base.member_conf(ALICE).rating() == 12
+    assert await base.member_conf(CAROL).rating() == 0
+
+
+async def test_cross_midnight_retry_photographs_the_pre_table_record():
+    # 零点后才出结果的一桌在写成员键中途被打断，次日才恢复提交：成绩单上的赛季号和
+    # 日号决定归属，这桌仍是新赛季的首局、记在出结果那天；同桌每个人的收尾赛季
+    # 快照都必须是赛前记录，不能因为中断前写到谁而口径不一。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    today = rpsarena._beijing_day(time.time())
+    await seed_ladder(((ALICE, 120, 11), (BOB, 100, 5)), 2, today)
+    # The boundary has passed; the settlement is waiting for this table.
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    # Rated as the new season's first game for every seat: BOB scored most.
+    expected = rules.elo_ratings([rpsarena.START_RATING] * 3, [1, 3, 2])
+    assert expected == [0, 12, 0]
+
+    await settle_interrupted(token, BOB, {BOB: 3, CAROL: 2, ALICE: 1})
+
+    # ALICE was written as the new season's first game; BOB and CAROL were not
+    # written at all. The verdict carries both stamps.
+    assert await ladder_record(ALICE) == (0, 1, 0, 0, 3, today)
+    assert await ladder_record(BOB) == (100, 5, 0, 0, 2, today)
+    record = (await tables())[token]
+    assert record["verdict"]["season"] == 3
+    assert record["verdict"]["day"] == today
+    assert not record.get("committed")
+
+    # Recovery lands the next day.
+    real_time = time.time
+    real_deposit = base.bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("deposit down")
+
+    time.time = lambda: real_time() + 86400
+    try:
+        await cog._bridge_recover_guild(guild)
+        assert await tables() == {}
+        # One rule for the whole table: every seat is photographed on the
+        # record it had before the table, ALICE's interrupted write included.
+        final = (await base.state()).get("season_final") or {}
+        assert final[str(ALICE)] == {
+            "rating": 120,
+            "games": 11,
+            "wins": 0,
+            "losses": 0,
+            "season": 2,
+        }
+        assert final[str(BOB)] == {
+            "rating": 100,
+            "games": 5,
+            "wins": 0,
+            "losses": 0,
+            "season": 2,
+        }
+        assert final[str(CAROL)]["season"] == 0
+        assert final[str(CAROL)]["games"] == 0
+        # The table stays the new season's first game and stays on the day it
+        # was decided, although the commit landed a day later.
+        for member_id, rating in zip((ALICE, BOB, CAROL), expected):
+            assert await ladder_record(member_id) == (rating, 1, 0, 0, 3, today)
+
+        # The settlement pays instantly, so the closing ranking is asserted on
+        # an unpaid ledger.
+        base.bank.deposit_credits = deposit
+        assert await cog._settle_season(guild) is True
+    finally:
+        time.time = real_time
+        base.bank.deposit_credits = real_deposit
+    data = await base.state()
+    assert data["season"] == 3
+    assert data.get("season_final") == {}
+    assert [entry["id"] for entry in data["payouts"]] == [ALICE, BOB]
+    rows = rpsarena._standings(await cog.config.all_members(guild), 3)
+    assert [(row[0], row[1], row[4]) for row in rows] == [
+        (BOB, 12, 1),
+        (ALICE, 0, 1),
+        (CAROL, 0, 1),
+    ]
+
+
+async def test_table_decided_before_midnight_keeps_its_season_when_committed_late():
+    # 午夜前出了结果、写成员键中途被打断，次日才恢复提交：归属在出结果时冻结，这桌
+    # 仍算午夜前那个赛季、记在出结果那天，不会因为落账晚了就改判成新赛季首局。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    today = rpsarena._beijing_day(time.time())
+    await seed_ladder(((ALICE, 120, 11), (BOB, 100, 5)), 2, today)
+    await cog.config.guild(guild).pool.set(1000)
+    # The boundary is still an hour away when the table is settled.
+    await cog.config.guild(guild).season_end.set(int(time.time()) + 3600)
+    # Rated on the closing season's records: BOB scored most and overtakes ALICE.
+    expected = rules.elo_ratings([120, 100, 0], [1, 3, 2])
+    assert expected == [106, 111, 4]
+
+    await settle_interrupted(token, BOB, {BOB: 3, CAROL: 2, ALICE: 1})
+
+    # ALICE was written on the closing season's ratings; BOB and CAROL were
+    # not written at all.
+    assert await ladder_record(ALICE) == (106, 12, 0, 0, 2, today)
+    assert await ladder_record(BOB) == (100, 5, 0, 0, 2, today)
+    record = (await tables())[token]
+    assert record["verdict"]["season"] == 2
+    assert record["verdict"]["day"] == today
+    assert not record.get("committed")
+
+    # Recovery lands the next day, after the boundary.
+    real_time = time.time
+    real_deposit = base.bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("deposit down")
+
+    time.time = lambda: real_time() + 86400
+    try:
+        await cog._bridge_recover_guild(guild)
+        assert await tables() == {}
+        # No snapshot was taken: the table counts in the season it was decided
+        # in, so the closing ranking ranks it together with that season's
+        # records. Every seat keeps the day the table was decided on.
+        assert (await base.state()).get("season_final") == {}
+        for member_id, rating, games in zip((ALICE, BOB, CAROL), expected, (12, 6, 1)):
+            assert await ladder_record(member_id) == (rating, games, 0, 0, 2, today)
+
+        # The settlement pays instantly, so the closing ranking is asserted on
+        # an unpaid ledger.
+        base.bank.deposit_credits = deposit
+        assert await cog._settle_season(guild) is True
+    finally:
+        time.time = real_time
+        base.bank.deposit_credits = real_deposit
+    data = await base.state()
+    assert data["season"] == 3
+    # The closing ranking counts the table: BOB's 111 took first place from
+    # ALICE's 106, and CAROL's first game is ranked with them.
+    payouts = [
+        (entry["id"], entry["rank"], entry["amount"]) for entry in data["payouts"]
+    ]
+    assert payouts == [(BOB, 1, 251), (ALICE, 2, 181), (CAROL, 3, 140)]
+
+
+async def test_committed_table_retried_after_midnight_only_pays():
+    # 成员记录已写完、只欠奖金的一桌在午夜后被重试（这里是赛季计时器；重载恢复和
+    # 管理员关闭天梯走同一个入口）：不得重新落账——积分、局数、赛季号、日号都停在
+    # 第一次落账的结果，也不补收尾赛季快照，只把奖金发出去，且只发一次。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    today = rpsarena._beijing_day(time.time())
+    await seed_ladder(((ALICE, 130, 12), (BOB, 100, 5)), 2, today)
+    await cog.config.guild(guild).season_end.set(int(time.time()) + 3600)
+
+    async def deposit(member, amount):
+        raise RuntimeError("deposit down")
+
+    real_deposit = base.bank.deposit_credits
+    base.bank.deposit_credits = deposit
+    try:
+        await cog._bridge_settle(guild, token, {ALICE: 3, BOB: 2, CAROL: 1})
+    finally:
+        base.bank.deposit_credits = real_deposit
+
+    # Every member value landed before the boundary; only the payout is owed.
+    assert rules.elo_ratings([130, 100, 0], [3, 2, 1]) == [139, 99, 0]
+    landed = {
+        ALICE: (139, 13, 0, 0, 2, today),
+        BOB: (99, 6, 0, 0, 2, today),
+        CAROL: (0, 1, 0, 0, 2, today),
+    }
+    for member_id, expected in landed.items():
+        assert await ladder_record(member_id) == expected
+    record = (await tables())[token]
+    assert record["committed"] is True
+    assert (await base.state()).get("season_final") == {}
+    owed = {entry["id"]: entry["amount"] for entry in (await base.state())["payouts"]}
+    assert owed == {ALICE: 32, BOB: 21}
+
+    # Midnight passes before the season timer retries the payout.
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    await cog._bridge_tick_recover(guild)
+    assert await tables() == {}
+    for member_id, expected in landed.items():
+        assert await ladder_record(member_id) == expected
+    data = await base.state()
+    assert data.get("season_final") == {}
+    assert data["payouts"] == []
+    # The prize moved exactly once.
+    assert await base.balance(ALICE) == 980 + 32
+    assert await base.balance(BOB) == 980 + 21
+    assert await base.balance(CAROL) == 980
+
+
+async def test_committed_old_table_retried_after_midnight_only_pays():
+    # 升级前落账完成、只欠奖金的桌（成绩单没有戳）在午夜后被重试：同样不得重新落账。
+    # 旧成绩单落账时才看钟，重放的话会被时钟改判到新赛季；已落账的桌只补发奖金。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    today = rpsarena._beijing_day(time.time())
+    await seed_ladder(((ALICE, 120, 11), (BOB, 100, 5)), 2, today)
+    await cog.config.guild(guild).season_end.set(int(time.time()) + 3600)
+    verdict = {
+        "players": [ALICE, BOB, CAROL],
+        "season": 2,
+        "ratings": {
+            str(ALICE): {"rating": 108, "games": 12},
+            str(BOB): {"rating": 112, "games": 6},
+            str(CAROL): {"rating": 0, "games": 1},
+        },
+        "payouts": [
+            {"id": BOB, "rank": 1, "amount": 32, "before": 980, "code": ""},
+            {"id": CAROL, "rank": 2, "amount": 21, "before": 980, "code": ""},
+        ],
+        "fee": 6,
+        "leftover": 1,
+        "text": "断桥结束。",
+        "at": time.time(),
+    }
+    await update_table(
+        token, state="settled", verdict=verdict, text="断桥结束。", committed=False
+    )
+    landed = {
+        ALICE: (108, 12, 0, 0, 2, today),
+        BOB: (112, 6, 0, 0, 2, today),
+        CAROL: (0, 1, 0, 0, 2, today),
+    }
+
+    async def deposit(member, amount):
+        raise RuntimeError("deposit down")
+
+    real_deposit = base.bank.deposit_credits
+    base.bank.deposit_credits = deposit
+    try:
+        await cog._bridge_recover_guild(guild)
+    finally:
+        base.bank.deposit_credits = real_deposit
+    # Before midnight the old verdict is committed as rated; the payout is owed.
+    assert (await tables())[token]["committed"] is True
+    for member_id, expected in landed.items():
+        assert await ladder_record(member_id) == expected
+
+    # Midnight passes before the season timer retries the payout.
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    await cog._bridge_tick_recover(guild)
+    assert await tables() == {}
+    for member_id, expected in landed.items():
+        assert await ladder_record(member_id) == expected
+    data = await base.state()
+    assert data.get("season_final") == {}
+    assert data["payouts"] == []
+    assert await base.balance(BOB) == 980 + 32
+    assert await base.balance(CAROL) == 980 + 21
+    assert await base.balance(ALICE) == 980
+
+
+async def test_old_verdict_crossing_midnight_lands_in_the_new_season():
+    # 升级前留下的成绩单没有赛季号和日号这两个戳（也没存赛前记录）：落账时才退回
+    # 看钟，跨零点提交照样落进新赛季，积分无从重算就停在起步分、只数局；收尾赛季
+    # 快照退回取成员当前记录。
+    token, _record = await fabricate([ALICE, BOB, CAROL])
+    await cog.config.guild(guild).season.set(2)
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    for member_id, rating, games in ((ALICE, 120, 11), (BOB, 100, 5)):
+        member_cfg = base.member_conf(member_id)
+        await member_cfg.rating.set(rating)
+        await member_cfg.games.set(games)
+        await member_cfg.season.set(2)
+        await member_cfg.stat_day.set(yesterday)
+    verdict = {
+        "players": [ALICE, BOB, CAROL],
+        "season": 2,
+        "ratings": {
+            str(ALICE): {"rating": 108, "games": 12},
+            str(BOB): {"rating": 112, "games": 6},
+            str(CAROL): {"rating": 0, "games": 1},
+        },
+        "payouts": [
+            {"id": BOB, "rank": 1, "amount": 32, "before": 980, "code": ""},
+        ],
+        "fee": 6,
+        "leftover": 1,
+        "text": "断桥结束。",
+    }
+    await update_table(
+        token,
+        state="settled",
+        verdict=verdict,
+        text="断桥结束。",
+        committed=False,
+    )
+    await cog._bridge_recover_guild(guild)
+    assert await tables() == {}
+    for member_id in (ALICE, BOB, CAROL):
+        assert await base.member_conf(member_id).season() == 3
+        assert await base.member_conf(member_id).rating() == 0
+        assert await base.member_conf(member_id).games() == 1
+    final = (await base.state()).get("season_final") or {}
+    assert final[str(ALICE)]["rating"] == 120
+    assert final[str(ALICE)]["games"] == 11
+    assert final[str(BOB)]["rating"] == 100
+    assert final[str(BOB)]["games"] == 5
 
 
 async def test_payout_cap_note_is_written_to_the_card():
@@ -2099,6 +2653,14 @@ TESTS = (
     test_settlement_commits_fee_leftover_and_absolute_ratings,
     test_settlement_replays_absolute_elo_over_existing_rps_stats,
     test_first_bridge_of_season_resets_old_wins_and_losses,
+    test_bridge_commit_cuts_yesterday_counters,
+    test_day_cut_retry_replays_trimmed_rows,
+    test_cross_midnight_result_stays_out_of_closing_ranking,
+    test_cross_midnight_retry_photographs_the_pre_table_record,
+    test_table_decided_before_midnight_keeps_its_season_when_committed_late,
+    test_committed_table_retried_after_midnight_only_pays,
+    test_committed_old_table_retried_after_midnight_only_pays,
+    test_old_verdict_crossing_midnight_lands_in_the_new_season,
     test_payout_cap_note_is_written_to_the_card,
     test_final_panel_send_failure_falls_back_to_card_text,
     test_five_player_split_games_increment_and_elo,
