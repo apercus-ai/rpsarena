@@ -505,6 +505,7 @@ async def reset(*, balances=None, **overrides):
         "pool": 0,
         "season": 0,
         "season_end": 0,
+        "season_final": {},
         "payouts": [],
         "codes": {},
         "bridge_tables": {},
@@ -2307,6 +2308,9 @@ async def test_match_in_progress_delays_settlement():
     challenge_inter = await challenge(ALICE)
     task, accept_inter = await accept_start(BOB)
     await throw(accept_inter, BOB, "石头")
+    message = await live_match_message()
+    timer = cog._ttl_tasks.get(message.id)
+    assert timer is not None
     # The boundary passes while the match is live (one started after the boundary is refused).
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     patch_guild_lookup()
@@ -2323,6 +2327,14 @@ async def test_match_in_progress_delays_settlement():
     )
     await asyncio.wait_for(task, 5)
     assert (await state())["pool"] == 102
+    # The card shows the final text. The boundary snapshot is taken in the same
+    # settlement and must never stand in for it.
+    assert message.embed.description == (
+        f"<@{BOB}> 以 2:0 战胜 <@{ALICE}>，赢得 18 credits，2 进入奖池。 "
+        f"<@{BOB}> +16 分，<@{ALICE}> 0 分"
+    )
+    # The final edit re-armed the card's deletion timer.
+    assert cog._ttl_tasks.get(message.id) is not timer
     patch_guild_lookup()
     try:
         await cog._season_tick()
@@ -2331,6 +2343,136 @@ async def test_match_in_progress_delays_settlement():
     data = await state()
     assert data["season"] == 1
     assert data["payouts"] == []
+
+
+async def test_cross_midnight_match_payout_failure_still_closes():
+    # 跨零点对局遇上奖金入账失败：失败提示接在最终文案后面，结算弹窗、赛果公告、
+    # 面板刷新与卡片编辑都不能被跳过，待补发的奖金留给下次启动补发。
+    import rpsarena
+
+    await reset()
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(200, 1)(BOB)
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await throw(accept_inter, BOB, "石头")
+    message = await live_match_message()
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    real_deposit = bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("storage down")
+
+    bank.deposit_credits = deposit
+    try:
+        await throw(challenge_inter, ALICE, "剪刀")
+        await play_rounds(
+            challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")]
+        )
+        await asyncio.wait_for(task, 5)
+    finally:
+        bank.deposit_credits = real_deposit
+    final = (
+        f"<@{BOB}> 以 2:0 战胜 <@{ALICE}>，赢得 18 credits，2 进入奖池。 "
+        f"<@{BOB}> +16 分，<@{ALICE}> 0 分"
+    )
+    assert message.embed.description == final + " 奖励发放失败，将在下次启动时补发。"
+    # Everything after the card edit ran as well.
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    assert f"<@{BOB}>  排名 #1" in loser_view.embed.fields[0].value
+    assert any(
+        sent["embed"] is not None and sent["embed"].title == "本场赛果"
+        for sent in channel.sent
+    )
+    # The unpaid verdict stays stored for the retry on the next load.
+    owed = one(await state())
+    assert (owed["winner"], owed["prize"]) == (BOB, 18)
+    assert not owed.get("paid")
+    assert not cog._match_messages
+    assert await balance(BOB) == 990
+    await cog._recover_guild(guild)
+    assert await balance(BOB) == 1008
+    assert (await state())["matches"] == {}
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+    assert (await state())["season"] == 1
+
+
+async def test_cross_midnight_result_belongs_to_the_new_season():
+    # 跨零点才收尾的对局算新赛季的成绩：积分从 0 分起算并盖上新赛季的赛季号，
+    # 收尾赛季按零点前的快照排名发奖；结算落地后个人页、排行榜与下一局都保留它。
+    import rpsarena
+
+    await reset()
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(150, 1)(BOB)
+    await cog.config.guild(guild).pool.set(100)
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await throw(accept_inter, BOB, "剪刀")
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    await throw(challenge_inter, ALICE, "石头")
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    # The season number waits for the settlement, the result does not: both
+    # records are already the next season's, rated from the starting ratings.
+    for member_id in (ALICE, BOB):
+        assert await member_conf(member_id).season() == 1
+        assert await member_conf(member_id).games() == 1
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(ALICE).wins() == 1
+    assert await member_conf(ALICE).losses() == 0
+    assert await member_conf(BOB).rating() == 0
+    assert await member_conf(BOB).losses() == 1
+    # The closing season keeps what the records held before the boundary.
+    final = (await state())["season_final"]
+    assert final[str(ALICE)]["rating"] == 200
+    assert final[str(ALICE)]["games"] == 2
+    assert final[str(BOB)]["rating"] == 150
+    # The popup sent right after the match already reads the next season.
+    winner_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    status = winner_view.embed.fields[0].value
+    assert f"<@{ALICE}>  排名 #1 · 剩余 1008 credits · 积分 16（青铜）" in status
+    assert f"<@{BOB}>  排名 #2 · 剩余 990 credits · 积分 0（青铜）" in status
+
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+    data = await state()
+    assert data["season"] == 1
+    assert data["season_final"] == {}
+    # Rank 1 was paid on the snapshot (200), not on the 16 the match wrote.
+    assert await balance(ALICE) == 1000 - 10 + 18 + 25
+    assert await balance(BOB) == 1000 - 10 + 18
+    # The new season keeps the cross-midnight result.
+    text = await cog._record_text(guild, members[ALICE])
+    assert "本赛季积分 16 分（青铜），1 局 1 胜 0 负。" in text
+    rows = rpsarena._standings(await cog.config.all_members(guild), 1)
+    assert [(row[0], row[1], row[4]) for row in rows] == [(ALICE, 16, 1), (BOB, 0, 1)]
+    board = await cog._leaderboard_text(guild, ALICE)
+    assert f"1. <@{ALICE}> — 16 分 青铜（1 局 1 胜 0 负）" in board
+    assert f"2. <@{BOB}> — 0 分 青铜（1 局 0 胜 1 负）" in board
+
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    # The next match of the new season continues from it instead of starting over.
+    assert await member_conf(ALICE).rating() == 31
+    assert await member_conf(ALICE).games() == 2
+    assert await member_conf(ALICE).wins() == 2
+    assert await member_conf(BOB).rating() == 0
+    assert await member_conf(BOB).games() == 2
+    assert await member_conf(BOB).losses() == 2
 
 
 async def test_settle_command_refuses_live_match():
@@ -8785,6 +8927,8 @@ TESTS = (
     test_season_code_is_dmed_to_the_right_player,
     test_season_failed_dm_posts_notice_without_code,
     test_match_in_progress_delays_settlement,
+    test_cross_midnight_match_payout_failure_still_closes,
+    test_cross_midnight_result_belongs_to_the_new_season,
     test_settle_command_refuses_live_match,
     test_code_command_appends_duplicates_and_clears,
     test_second_match_failed_withdrawal_refunds_only_challenger,

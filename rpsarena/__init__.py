@@ -126,6 +126,15 @@ def _games_played(data: dict, season: int) -> int:
     )
 
 
+def _live_season(season: int, season_end: int, now: Optional[float] = None) -> int:
+    """The season a result landing now belongs to. The stored number only moves
+    when the settlement lands, so between the boundary and that landing a
+    result already belongs to the next season."""
+    if season_end and season_end <= (time.time() if now is None else now):
+        return season + 1
+    return season
+
+
 def _standings(members: dict, season: int, stat_day: int = 0):
     # stat_day filters the display: a record last written on an earlier day counts
     # for zero until a match is written again. Prize payouts leave it at 0 so a
@@ -1940,7 +1949,12 @@ class RPSArena(commands.Cog):
                 self._match_messages.pop(token, None)
                 return  # settled, paid or refunded by another path; never pay twice
             loser_id = p2 if winner_id == p1 else p1
-            season = int(data.get("season") or 0)
+            closing = int(data.get("season") or 0)
+            # A match that lands after the boundary but before the settlement
+            # already belongs to the next season: it is rated from the starting
+            # ratings and stamped for that season, while the closing season
+            # ranks on the pre-boundary snapshots taken below.
+            season = _live_season(closing, int(data.get("season_end") or 0))
             winner_cfg = self.config.member_from_ids(guild.id, winner_id)
             loser_cfg = self.config.member_from_ids(guild.id, loser_id)
             winner_data = await winner_cfg.all()
@@ -2006,35 +2020,33 @@ class RPSArena(commands.Cog):
                     "pool": int(fresh.get("pool") or 0) + fee,
                 }
             )
-            # A match finishing after the season boundary but before the
-            # settlement lands belongs to the new day. The closing season must
-            # still rank on the pre-boundary record, so the first post-boundary
-            # write of each participant snapshots it here (this match's Elo
-            # delta and counters stay out of the closing ranking). The row
-            # keeps the record's own season stamp: a member whose last write
-            # was an earlier season was not a participant before midnight, and
-            # this match must not enroll them into the closing ranking either.
-            if int(data.get("season_end") or 0) != 0 and int(
-                data["season_end"]
-            ) <= time.time():
-                final = dict(data.get("season_final") or {})
+            # The closing season must still rank on the pre-boundary record, so
+            # the first post-boundary write of each participant moves that record
+            # into the snapshot (this match's Elo delta and counters stay out of
+            # the closing ranking). A record already stamped for the next season
+            # was written after the boundary and has its snapshot. The row keeps
+            # the record's own season stamp: a member whose last write was an
+            # earlier season was not a participant before midnight, and this
+            # match must not enroll them into the closing ranking either.
+            if season != closing:
+                boundary_rows = dict(data.get("season_final") or {})
                 for member_id, member_data in (
                     (winner_id, winner_data),
                     (loser_id, loser_data),
                 ):
                     if (
-                        int(member_data.get("stat_day") or 0) != today
-                        and str(member_id) not in final
+                        int(member_data.get("season") or 0) != season
+                        and str(member_id) not in boundary_rows
                     ):
-                        final[str(member_id)] = {
+                        boundary_rows[str(member_id)] = {
                             "rating": int(member_data.get("rating") or 0),
-                            "games": _games_played(member_data, season),
+                            "games": _games_played(member_data, closing),
                             "wins": int(member_data.get("wins") or 0),
                             "losses": int(member_data.get("losses") or 0),
                             "season": int(member_data.get("season") or 0),
                         }
-                if final != (data.get("season_final") or {}):
-                    await cfg.season_final.set(final)
+                if boundary_rows != (data.get("season_final") or {}):
+                    await cfg.season_final.set(boundary_rows)
             # Only the ladder keys are written: a whole-group write from these reads would
             # revert claim_day and anything else written while the match was running.
             # wins/losses/games carry their freshly computed day values, so a day
@@ -4143,12 +4155,29 @@ class RPSArena(commands.Cog):
                         "failed": not cleared,
                     }
                 else:
-                    season = int(data.get("season") or 0)
+                    # A table decided after the boundary but before the
+                    # settlement already belongs to the next season, exactly
+                    # like a match decided there.
+                    now = time.time()
+                    season = _live_season(
+                        int(data.get("season") or 0),
+                        int(data.get("season_end") or 0),
+                        now,
+                    )
                     seats = []
+                    base = {}
                     for player_id in players:
                         member_data = await self.config.member_from_ids(
                             guild.id, player_id
                         ).all()
+                        # The ladder record as it stands before the table. When
+                        # the table was decided after the boundary, the closing
+                        # season ranks on this record and not on what the table
+                        # writes.
+                        base[str(player_id)] = {
+                            key: int(member_data.get(key) or 0)
+                            for key in ("rating", "games", "wins", "losses", "season")
+                        }
                         rating = int(member_data.get("rating") or 0)
                         wins = int(member_data.get("wins") or 0)
                         losses = int(member_data.get("losses") or 0)
@@ -4181,13 +4210,26 @@ class RPSArena(commands.Cog):
                     text = self._bridge_final_text(entries, fee, leftover, currency)
                     verdict = {
                         "players": players,
+                        # Where the table belongs was decided the moment the
+                        # result came out: the season it was rated for and the
+                        # day it landed on. The commit replays these two stamps
+                        # without looking at the clock, so a payout retried
+                        # after the boundary or the next day leaves the table
+                        # where it was decided.
                         "season": season,
+                        "day": _beijing_day(now),
                         "ratings": ratings_map,
+                        # The pre-table record: the closing season's snapshot
+                        # when the table belongs to the next season. Every seat
+                        # is photographed from here, so the snapshot is the
+                        # same for a seat an interrupted attempt had already
+                        # written.
+                        "base": base,
                         "payouts": entries,
                         "fee": int(fee),
                         "leftover": int(leftover),
                         "text": text,
-                        "at": time.time(),
+                        "at": now,
                     }
                     record = {
                         **record,
@@ -4263,10 +4305,11 @@ class RPSArena(commands.Cog):
     async def _bridge_commit_locked(
         self, guild: discord.Guild, token: str
     ) -> dict:
-        """Finish a table whose verdict is already written: replay the absolute
-        member values and pay the payout rows once. A cleared table stays stored
-        until _finish_bridge_outcome attempted its settlement panel. The caller
-        holds the guild lock."""
+        """Finish a table whose verdict is already written: replay the member
+        values exactly where the verdict says the table belongs, commit the fee
+        and the payout rows once, and pay them. A committed table only owes its
+        payout. A cleared table stays stored until _finish_bridge_outcome
+        attempted its settlement panel. The caller holds the guild lock."""
         cfg = self.config.guild(guild)
         tables = dict(await cfg.bridge_tables() or {})
         record = tables.get(token)
@@ -4287,17 +4330,62 @@ class RPSArena(commands.Cog):
                 "cleared": False,
                 "failed": True,
             }
-        season = int(verdict.get("season") or 0)
-        today = _beijing_day(time.time())
+        text = str(record.get("text") or verdict.get("text") or "")
+        if record.get("committed"):
+            # The commit write landed: every member value is final and only the
+            # payout can still be owed. A retry replays nothing, whatever the
+            # clock says by then.
+            return await self._bridge_pay_locked(guild, token, record, text)
+        # The season number only moves when the settlement lands, so a table
+        # decided after the boundary but before it already belongs to the next
+        # season, exactly like a match decided there.
+        closing = int(await cfg.season() or 0)
+        rewritten = False
+        if verdict.get("day"):
+            # The verdict carries the season it was rated for and the day it was
+            # decided on: the commit lands the table exactly there, whenever it
+            # runs. Its rows were rated for that season when the result came out.
+            season = int(verdict.get("season") or 0)
+            today = int(verdict.get("day") or 0)
+        else:
+            # A verdict from before these stamps is settled by the clock. When
+            # the commit lands in another season than the verdict was rated for
+            # (interrupted before the boundary, committed after it), the table
+            # lands as the new season's first game on the starting ratings: a
+            # verdict that old cannot be rated again, so it counts the games
+            # only, and the closing season's counters are dropped.
+            today = _beijing_day(time.time())
+            season = _live_season(closing, int(await cfg.season_end() or 0))
+            if season != closing and int(verdict.get("season") or 0) != season:
+                verdict["season"] = season
+                for member_id, row in (verdict.get("ratings") or {}).items():
+                    verdict["ratings"][member_id] = {
+                        **row,
+                        "rating": START_RATING,
+                        "games": 1 if int(row.get("games") or 0) else 0,
+                        "wins": 0,
+                        "losses": 0,
+                    }
+                rewritten = True
+        season_due = season != closing
         # Pass 1 computes every member's effective row. The row holds the absolute
-        # values as of the verdict, but only a member already written today may
-        # keep them: otherwise the replay would resurface an earlier day's
-        # counters, so the stale base is cut and this table lands as the day's
-        # first game (a bridge table adds exactly one game and never a win or a
-        # loss). The cut values are rewritten into the verdict row itself.
-        season_end = int(await cfg.season_end() or 0)
-        season_due = season_end != 0 and season_end <= time.time()
+        # values as of the verdict, but only a member already written on the day
+        # the table was decided may keep them: otherwise the replay would
+        # resurface an earlier day's counters, so the stale base is cut and this
+        # table lands as the day's first game (a bridge table adds exactly one
+        # game and never a win or a loss). The cut values are rewritten into
+        # the verdict row itself.
+        # Accepted risk: the cut has no ordering check, only this day comparison.
+        # A member whose record is NEWER than the verdict day — they played a
+        # normal match between a failed commit and this retry — matches the cut
+        # too, so the replay overwrites their newer results and rewinds their
+        # day mark. Reaching it needs the commit to fail right at the boundary
+        # and that member to write before the next 30s tick; the closing-season
+        # snapshot still comes from the verdict's pre-table base, so only the
+        # new season's record is affected. Judged rare enough to accept over a
+        # speculative merge-forward of mismatched Elo eras.
         final_map = dict(await cfg.season_final() or {})
+        base = verdict.get("base") or {}
         rows = {}
         snapshot = {}
         trimmed = False
@@ -4319,31 +4407,40 @@ class RPSArena(commands.Cog):
                     "losses": losses,
                 }
                 trimmed = True
-                # The pre-boundary record is what the closing season must rank
-                # on; this table's own result stays in the new day's data. The
-                # snapshot keeps the record's own season stamp, so a member who
-                # never played the closing season (an older season's stamp, or
-                # a fresh 0) is photographed as the non-participant they were
-                # before midnight instead of being enrolled by this table.
-                if season_due and str(member_id) not in final_map:
-                    snapshot[str(member_id)] = {
-                        "rating": int(member_data.get("rating") or 0),
-                        "games": _games_played(member_data, season),
-                        "wins": int(member_data.get("wins") or 0),
-                        "losses": int(member_data.get("losses") or 0),
-                        "season": int(member_data.get("season") or 0),
-                    }
             rows[member_id] = {
                 "games": games,
                 "wins": wins,
                 "losses": losses,
                 "cut": member_day != today,
             }
+            if season_due and str(member_id) not in final_map:
+                # The pre-boundary record is what the closing season must rank
+                # on; this table's own result stays in the new season's data.
+                # It is the record the verdict kept from before the table, so
+                # every seat is photographed the same way even when an earlier
+                # attempt had already written some of them. The snapshot keeps
+                # the record's own season stamp, so a member who never played
+                # the closing season (an older season's stamp, or a fresh 0) is
+                # photographed as the non-participant they were before midnight
+                # instead of being enrolled by this table.
+                before = base.get(str(member_id))
+                if before is None and member_day != today:
+                    # A verdict from before the record was kept still finds the
+                    # member's record untouched by the table.
+                    before = member_data
+                if before is not None:
+                    snapshot[str(member_id)] = {
+                        "rating": int(before.get("rating") or 0),
+                        "games": _games_played(before, closing),
+                        "wins": int(before.get("wins") or 0),
+                        "losses": int(before.get("losses") or 0),
+                        "season": int(before.get("season") or 0),
+                    }
         # Persist the rewritten rows before any member key is touched: pass 2
         # replays exactly these values, so a commit interrupted anywhere (payout
         # left unpaid, process killed mid-writes) re-reads the same absolute
         # rows on retry and the day cut stays idempotent.
-        if trimmed:
+        if trimmed or rewritten:
             tables = dict(await cfg.bridge_tables() or {})
             if tables.get(token) is not None:
                 tables[token] = {**tables[token], "verdict": verdict}
@@ -4363,33 +4460,39 @@ class RPSArena(commands.Cog):
             await member_cfg.season.set(season)
             if row["cut"]:
                 await member_cfg.stat_day.set(today)
-        text = str(record.get("text") or verdict.get("text") or "")
-        if not record.get("committed"):
-            fresh = await cfg.all()
-            current = (fresh.get("bridge_tables") or {}).get(token)
-            if current is None:
-                return {
-                    "token": token,
-                    "record": record,
-                    "text": text,
-                    "cleared": True,
-                    "failed": False,
-                }
-            fresh_tables = dict(fresh.get("bridge_tables") or {})
-            fresh_tables[token] = {**current, "committed": True}
-            # One write carries the fee, the payout rows and the committed mark,
-            # so a retry can never add the fee or the rows a second time.
-            await cfg.set(
-                {
-                    **fresh,
-                    "pool": int(fresh.get("pool") or 0)
-                    + int(verdict.get("fee") or 0)
-                    + int(verdict.get("leftover") or 0),
-                    "payouts": list(fresh.get("payouts") or [])
-                    + [dict(entry) for entry in (verdict.get("payouts") or [])],
-                    "bridge_tables": fresh_tables,
-                }
-            )
+        fresh = await cfg.all()
+        current = (fresh.get("bridge_tables") or {}).get(token)
+        if current is None:
+            return {
+                "token": token,
+                "record": record,
+                "text": text,
+                "cleared": True,
+                "failed": False,
+            }
+        fresh_tables = dict(fresh.get("bridge_tables") or {})
+        fresh_tables[token] = {**current, "committed": True}
+        # One write carries the fee, the payout rows and the committed mark,
+        # so a retry can never add the fee or the rows a second time.
+        await cfg.set(
+            {
+                **fresh,
+                "pool": int(fresh.get("pool") or 0)
+                + int(verdict.get("fee") or 0)
+                + int(verdict.get("leftover") or 0),
+                "payouts": list(fresh.get("payouts") or [])
+                + [dict(entry) for entry in (verdict.get("payouts") or [])],
+                "bridge_tables": fresh_tables,
+            }
+        )
+        return await self._bridge_pay_locked(guild, token, record, text)
+
+    async def _bridge_pay_locked(
+        self, guild: discord.Guild, token: str, record: dict, text: str
+    ) -> dict:
+        """Pay the ledger a committed table's rows were appended to, and return
+        the table's outcome. The caller holds the guild lock."""
+        cfg = self.config.guild(guild)
         fresh = await cfg.all()
         # Always pay the current ledger, never a copy held by this table.
         _paid, _codes, notes, cleared = await self._pay_payouts(
@@ -4539,7 +4642,12 @@ class RPSArena(commands.Cog):
         p2 = int(match["p2"])
         loser_id = p2 if winner_id == p1 else p1
         stake = int(match["stake"])
-        season = int(await self.config.guild(guild).season() or 0)
+        cfg = self.config.guild(guild)
+        # A match that landed after the boundary is already the next season's
+        # result: the rank and rating shown are that season's.
+        season = _live_season(
+            int(await cfg.season() or 0), int(await cfg.season_end() or 0)
+        )
         # Normalize at the boundary: the member keys' type depends on the driver.
         raw_members = await self.config.all_members(guild)
         members = {int(member_id): data for member_id, data in raw_members.items()}
