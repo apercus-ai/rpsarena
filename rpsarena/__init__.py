@@ -32,6 +32,13 @@ REVENGE_TIMEOUT = 60.0
 # cancellation notice to the winner) self-delete after this many seconds —
 # deliberately shorter than the guild-wide TTL floor.
 REVENGE_NOTICE_TTL = 15
+# Floor lifetime for the post-match result popup: the loser can still start a
+# revenge in the last moment of the popup's own REVENGE_TIMEOUT window, and
+# that offer lives another one (the cancel button is re-armed into the popup
+# at flip time). A shorter TTL would sweep the 取消复仇 button while the
+# request is still pending. Only raises shorter settings; 0 (不清除) and any
+# longer guild policy keep their meaning.
+REVENGE_POPUP_TTL = int(REVENGE_TIMEOUT) * 2 + 1
 MIN_TTL = 60
 DEFAULT_TTL = 60
 MAX_TTL = 600
@@ -1144,6 +1151,15 @@ class RPSArena(commands.Cog):
         if ttl > MAX_TTL:
             return MAX_TTL
         return ttl
+
+    @staticmethod
+    def _popup_ttl(guild_ttl: int) -> int:
+        """Lifetime for the post-match result popups. Both revenge windows live
+        inside it (see REVENGE_POPUP_TTL); the guild policy is respected where
+        it can be: 0 still means never auto-delete, anything longer stands."""
+        if guild_ttl <= 0:
+            return 0
+        return max(guild_ttl, REVENGE_POPUP_TTL)
 
     def _schedule_delete(self, message, guild: discord.Guild, state_key=None) -> None:
         """Arm the TTL timer for a public message. The panel is exempt: nothing
@@ -4720,7 +4736,12 @@ class RPSArena(commands.Cog):
                 continue
             view.message = handle
             view.embed = viewer_embed
-            await self._ttl_ephemeral(side, handle)
+            # The popup can flip into its cancel form as late as REVENGE_TIMEOUT
+            # from now and the offer then lives another one; a clearing policy
+            # shorter than both windows must not sweep the button mid-offer.
+            await self._ttl_ephemeral(
+                side, handle, ttl=self._popup_ttl(await self._guild_ttl(guild))
+            )
 
     async def _revenge_expire(self, guild: discord.Guild, key: Tuple[int, int]) -> None:
         try:

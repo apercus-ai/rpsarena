@@ -557,6 +557,7 @@ async def reset(*, balances=None, **overrides):
     rpsarena.THROW_TIMEOUT = 20.0
     rpsarena.REVENGE_TIMEOUT = 60.0
     rpsarena.REVENGE_NOTICE_TTL = 15
+    rpsarena.REVENGE_POPUP_TTL = int(rpsarena.REVENGE_TIMEOUT) * 2 + 1
     rpsarena.MIN_TTL = 60
 
 
@@ -7787,6 +7788,8 @@ async def test_ttl_deletes_cards_and_ephemerals_but_not_panel():
         challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
     )
     await asyncio.wait_for(task, 5)
+    loser_popup = (await wait_for_view(challenge_inter, rpsarena.ResultView)).message
+    winner_popup = (await wait_for_view(accept_inter, rpsarena.ResultView)).message
     result_message = next(
         msg
         for msg in channel.messages.values()
@@ -7797,9 +7800,13 @@ async def test_ttl_deletes_cards_and_ephemerals_but_not_panel():
     assert message.deleted is True
     assert result_message.deleted is True
     assert panel_message.deleted is False
-    # The ephemeral prompts and the result popups are gone too.
+    # The ephemeral prompts still follow the guild policy…
     assert any(handle.deleted for handle in accept_inter.followup.sent_handles)
     assert any(handle.deleted for handle in challenge_inter.followup.sent_handles)
+    # …but the result popups are floored at REVENGE_POPUP_TTL: a one-second
+    # policy must not sweep a popup that may still carry a pending offer.
+    assert loser_popup.deleted is False
+    assert winner_popup.deleted is False
 
 
 async def test_ttl_zero_keeps_everything():
@@ -8820,6 +8827,40 @@ async def test_ttl_floor_and_clamp():
     assert await cog._guild_ttl(guild) == 0
 
 
+async def test_result_popup_survives_both_revenge_windows():
+    import rpsarena
+
+    await reset()
+    # The popup must outlive two back-to-back windows: the loser can start a
+    # revenge as late as REVENGE_TIMEOUT after the popup was sent, and that
+    # offer lives another REVENGE_TIMEOUT. A clearing policy shorter than both
+    # must never sweep the cancel button mid-offer; 0 still means never delete.
+    rpsarena.MIN_TTL = 0
+    rpsarena.REVENGE_TIMEOUT = 2.0
+    rpsarena.REVENGE_POPUP_TTL = int(rpsarena.REVENGE_TIMEOUT) * 2 + 1
+    assert cog._popup_ttl(0) == 0
+    assert cog._popup_ttl(600) == 600
+    assert cog._popup_ttl(4) == rpsarena.REVENGE_POPUP_TTL
+    # A one-second clearing policy is the trap: without the floor it would
+    # delete the popup before the offer could even expire.
+    await cog.config.guild(guild).message_ttl.set(1)
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    popup = loser_view.message
+    await asyncio.sleep(1.3)
+    assert popup.deleted is False  # the floor outlived the 1s guild policy
+    # Flip into the cancel form while the popup is still up.
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    assert loser_view.revenge.label == "取消复仇"
+    await asyncio.sleep(1.3)
+    assert popup.deleted is False  # offer still pending, popup must be around
+    # The offer expires unanswered; the popup follows at send + popup TTL.
+    await asyncio.sleep(3.3)
+    assert "对方未回应，复仇申请已过期" in loser_view.embed.description
+    assert popup.deleted is True
+
+
 async def test_invite_survives_pending_then_ttl():
     import rpsarena
 
@@ -9105,6 +9146,7 @@ TESTS = (
     test_double_accept_is_refused,
     test_zombie_offer_cleared_when_storage_fails,
     test_ttl_floor_and_clamp,
+    test_result_popup_survives_both_revenge_windows,
     test_invite_survives_pending_then_ttl,
     test_popup_buttons_grey_after_reload,
 )
