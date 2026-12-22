@@ -39,6 +39,11 @@ REVENGE_NOTICE_TTL = 15
 # request is still pending. Only raises shorter settings; 0 (不清除) and any
 # longer guild policy keep their meaning.
 REVENGE_POPUP_TTL = int(REVENGE_TIMEOUT) * 2 + 1
+# The winner's revenge confirm dialog is swept by the plain guild TTL, whose
+# read floor is MIN_TTL: keep MIN_TTL >= REVENGE_TIMEOUT, or a short clearing
+# policy could delete the accept button while the offer it answers is still
+# pending. (The result popup above derives its own floor and does not depend
+# on this coupling.)
 MIN_TTL = 60
 DEFAULT_TTL = 60
 MAX_TTL = 600
@@ -4880,6 +4885,10 @@ class RPSArena(commands.Cog):
             await self._revenge_note(guild, offer, "无法联系对方，复仇未送达。")
             return None
         response_view.message = handle
+        # Plain guild TTL with the MIN_TTL floor: it can fire no earlier than
+        # the offer's own expiry (MIN_TTL >= REVENGE_TIMEOUT), and the expiry
+        # task — created before this send — greys the buttons first. See the
+        # coupling note at MIN_TTL.
         await self._ttl_ephemeral(offer["winner_interaction"], handle)
         return offer_id
 
