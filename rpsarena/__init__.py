@@ -4396,15 +4396,10 @@ class RPSArena(commands.Cog):
         # table lands as the day's first game (a bridge table adds exactly one
         # game and never a win or a loss). The cut values are rewritten into
         # the verdict row itself.
-        # Accepted risk: the cut has no ordering check, only this day comparison.
-        # A member whose record is NEWER than the verdict day — they played a
-        # normal match between a failed commit and this retry — matches the cut
-        # too, so the replay overwrites their newer results and rewinds their
-        # day mark. Reaching it needs the commit to fail right at the boundary
-        # and that member to write before the next 30s tick; the closing-season
-        # snapshot still comes from the verdict's pre-table base, so only the
-        # new season's record is affected. Judged rare enough to accept over a
-        # speculative merge-forward of mismatched Elo eras.
+        # No ordering check is needed: while the table stays stored, _player_busy
+        # locks every seat out of any other match, and the entry points refuse new
+        # games after the boundary, so a retry only sees a record as of the
+        # verdict day or older.
         final_map = dict(await cfg.season_final() or {})
         base = verdict.get("base") or {}
         rows = {}
