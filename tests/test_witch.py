@@ -1600,14 +1600,17 @@ async def test_witch_ladder_rating_and_stats():
     await reset()
     alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
     bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    today = rpsarena._beijing_day(time.time())
     await alice_cfg.rating.set(100)
     await alice_cfg.wins.set(2)
     await alice_cfg.losses.set(1)
     await alice_cfg.games.set(3)
+    await alice_cfg.stat_day.set(today)
     await bob_cfg.rating.set(0)
     await bob_cfg.wins.set(1)
     await bob_cfg.losses.set(2)
     await bob_cfg.games.set(3)
+    await bob_cfg.stat_day.set(today)
     _, _, _table, card = await start_game(
         ALICE, BOB, poison1=2, poison2=7, first=ALICE
     )
@@ -1617,10 +1620,12 @@ async def test_witch_ladder_rating_and_stats():
     assert await bob_cfg.losses() == 2
     assert await bob_cfg.games() == 4
     assert await bob_cfg.season() == 0
+    assert await bob_cfg.stat_day() == today
     assert await alice_cfg.rating() == 80
     assert await alice_cfg.wins() == 2
     assert await alice_cfg.losses() == 2
     assert await alice_cfg.games() == 4
+    assert await alice_cfg.stat_day() == today
     description = card.embed.description or ""
     assert f"天梯积分：<@{BOB}> +20 分，<@{ALICE}> -20 分。" in description
     record = await cog._record_text(guild, members[BOB])
@@ -1628,6 +1633,100 @@ async def test_witch_ladder_rating_and_stats():
     board = await cog._leaderboard_text(guild, BOB)
     assert f"<@{BOB}> — 20 分 青铜（4 局 2 胜 2 负）" in board
     assert f"<@{ALICE}> — 80 分 白银（4 局 2 胜 2 负）" in board
+
+
+async def test_witch_ladder_day_cut_resets_counters_only():
+    await reset()
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    today = rpsarena._beijing_day(time.time())
+    yesterday = today - 1
+    await alice_cfg.rating.set(100)
+    await alice_cfg.wins.set(2)
+    await alice_cfg.losses.set(1)
+    await alice_cfg.games.set(3)
+    await alice_cfg.stat_day.set(yesterday)
+    await bob_cfg.rating.set(0)
+    await bob_cfg.wins.set(1)
+    await bob_cfg.losses.set(2)
+    await bob_cfg.games.set(3)
+    await bob_cfg.stat_day.set(yesterday)
+    _, _, _table, card = await start_game(
+        ALICE, BOB, poison1=2, poison2=7, first=ALICE
+    )
+    await eat(card, ALICE, 2)
+    # The rating survives a day rollover inside one season; the counters start over.
+    assert await bob_cfg.rating() == 20
+    assert await bob_cfg.wins() == 1
+    assert await bob_cfg.losses() == 0
+    assert await bob_cfg.games() == 1
+    assert await bob_cfg.stat_day() == today
+    assert await alice_cfg.rating() == 80
+    assert await alice_cfg.wins() == 0
+    assert await alice_cfg.losses() == 1
+    assert await alice_cfg.games() == 1
+    assert await alice_cfg.stat_day() == today
+    record = await cog._record_text(guild, members[BOB])
+    assert "20 分" in record and "1 局 1 胜 0 负" in record
+    board = await cog._leaderboard_text(guild, BOB)
+    assert f"<@{BOB}> — 20 分 青铜（1 局 1 胜 0 负）" in board
+    assert f"<@{ALICE}> — 80 分 白银（1 局 0 胜 1 负）" in board
+
+
+async def test_witch_ladder_cross_midnight_uses_new_season_and_snapshots():
+    await reset(pool=100, season=2)
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    bob_cfg = cog.config.member_from_ids(guild.id, BOB)
+    today = rpsarena._beijing_day(time.time())
+    for cfg, rating, games, wins, losses in (
+        (alice_cfg, 120, 5, 3, 2),
+        (bob_cfg, 100, 5, 2, 3),
+    ):
+        await cfg.rating.set(rating)
+        await cfg.games.set(games)
+        await cfg.wins.set(wins)
+        await cfg.losses.set(losses)
+        await cfg.season.set(2)
+        await cfg.stat_day.set(today)
+    _, _, _table, card = await start_game(
+        ALICE, BOB, poison1=2, poison2=7, first=ALICE
+    )
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 30)
+    await eat(card, ALICE, 2)
+    # The result landed after the boundary: it belongs to season 3 at 0 rating,
+    # while season 2 keeps the pre-boundary records for its closing ranking.
+    assert await bob_cfg.rating() == 16
+    assert await bob_cfg.wins() == 1
+    assert await bob_cfg.games() == 1
+    assert await bob_cfg.season() == 3
+    assert await bob_cfg.stat_day() == today
+    assert await alice_cfg.rating() == 0
+    assert await alice_cfg.losses() == 1
+    assert await alice_cfg.games() == 1
+    assert await alice_cfg.season() == 3
+    final = (await base.state()).get("season_final") or {}
+    assert final[str(ALICE)] == {
+        "rating": 120,
+        "games": 5,
+        "wins": 3,
+        "losses": 2,
+        "season": 2,
+    }
+    assert final[str(BOB)] == {
+        "rating": 100,
+        "games": 5,
+        "wins": 2,
+        "losses": 3,
+        "season": 2,
+    }
+    # The closing season ranks on the snapshots: Alice 120 beats Bob 100,
+    # even though Bob won the new-season game.
+    assert await cog._settle_season(guild) is True
+    data = await base.state()
+    assert data["season"] == 3
+    assert data["season_final"] == {}
+    assert await base.balance(ALICE) == 950 + 27
+    assert await base.balance(BOB) == 1040 + 19
 
 
 async def test_witch_ladder_resets_old_season_stats():
@@ -2512,6 +2611,8 @@ TESTS = (
     test_witch_insufficient_balance_rejects_open_and_join,
     test_witch_winner_payout_pool_and_text,
     test_witch_ladder_rating_and_stats,
+    test_witch_ladder_day_cut_resets_counters_only,
+    test_witch_ladder_cross_midnight_uses_new_season_and_snapshots,
     test_witch_ladder_resets_old_season_stats,
     test_witch_season_end_refuses_open_and_join,
     test_witch_blocks_season_settlement_until_finished,

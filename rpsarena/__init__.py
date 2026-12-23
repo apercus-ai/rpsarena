@@ -28,6 +28,22 @@ K_FACTOR = 32
 MAX_CONCURRENT_MATCHES = 10
 PENDING_CAP = 25
 REVENGE_TIMEOUT = 60.0
+# Transient revenge notices (the rejection prompt to the loser and the
+# cancellation notice to the winner) self-delete after this many seconds —
+# deliberately shorter than the guild-wide TTL floor.
+REVENGE_NOTICE_TTL = 15
+# Floor lifetime for the post-match result popup: the loser can still start a
+# revenge in the last moment of the popup's own REVENGE_TIMEOUT window, and
+# that offer lives another one (the cancel button is re-armed into the popup
+# at flip time). A shorter TTL would sweep the 取消复仇 button while the
+# request is still pending. Only raises shorter settings; 0 (不清除) and any
+# longer guild policy keep their meaning.
+REVENGE_POPUP_TTL = int(REVENGE_TIMEOUT) * 2 + 1
+# The winner's revenge confirm dialog is swept by the plain guild TTL, whose
+# read floor is MIN_TTL: keep MIN_TTL >= REVENGE_TIMEOUT, or a short clearing
+# policy could delete the accept button while the offer it answers is still
+# pending. (The result popup above derives its own floor and does not depend
+# on this coupling.)
 MIN_TTL = 60
 DEFAULT_TTL = 60
 MAX_TTL = 600
@@ -130,7 +146,19 @@ def _games_played(data: dict, season: int) -> int:
     )
 
 
-def _standings(members: dict, season: int):
+def _live_season(season: int, season_end: int, now: Optional[float] = None) -> int:
+    """The season a result landing now belongs to. The stored number only moves
+    when the settlement lands, so between the boundary and that landing a
+    result already belongs to the next season."""
+    if season_end and season_end <= (time.time() if now is None else now):
+        return season + 1
+    return season
+
+
+def _standings(members: dict, season: int, stat_day: int = 0):
+    # stat_day filters the display: a record last written on an earlier day counts
+    # for zero until a match is written again. Prize payouts leave it at 0 so a
+    # settlement that lands late still ranks the season it is closing out.
     rows = [
         (
             int(member_id),
@@ -141,6 +169,7 @@ def _standings(members: dict, season: int):
         )
         for member_id, data in members.items()
         if _games_played(data, season) > 0
+        and (not stat_day or int(data.get("stat_day") or 0) == stat_day)
     ]
     rows.sort(key=lambda row: (-row[1], row[4], -row[2], row[3], row[0]))
     return rows
@@ -293,10 +322,11 @@ class ThrowView(discord.ui.View):
         if not self.round.pick(self.player_id, choice):
             await interaction.response.send_message("你已经出过拳了。", ephemeral=True)
             return
-        for child in self.children:
-            child.disabled = True
+        # Keep nothing clickable on the picked prompt: re-rendering a fully
+        # disabled row is exactly what narrow-phone clients mis-measure into
+        # "…" truncation. The prompt ends as a single line of text.
         self.stop()
-        await interaction.response.edit_message(content=f"你选择了：{choice}", view=self)
+        await interaction.response.edit_message(content=f"你选择了：{choice}", view=None)
 
     @discord.ui.button(label="石头", style=discord.ButtonStyle.blurple, custom_id="rpsarena_rock")
     async def rock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -331,7 +361,8 @@ class AcceptView(discord.ui.View):
 
 
 class ResultView(discord.ui.View):
-    """The post-match popup. The loser's 复仇 button is live; everyone else's is grey."""
+    """The post-match popup. The loser's 复仇 button is live and flips into
+    取消复仇 while the offer pends; everyone else's is grey."""
 
     def __init__(
         self,
@@ -342,7 +373,6 @@ class ResultView(discord.ui.View):
         stake: int,
         viewer_id: int,
         can_revenge: bool,
-        loser_side: discord.Interaction,
         winner_side: discord.Interaction,
     ) -> None:
         super().__init__(timeout=REVENGE_TIMEOUT)
@@ -351,8 +381,10 @@ class ResultView(discord.ui.View):
         self.loser_id = loser_id
         self.winner_id = winner_id
         self.stake = stake
-        self.loser_side = loser_side
         self.winner_side = winner_side
+        # Set once a 复仇 press actually sent an offer; a second press on the
+        # then-flipped button takes that offer back.
+        self.offer_id = None
         self.message = None
         self.embed = None
         self.revenge.disabled = viewer_id != loser_id or not can_revenge
@@ -364,14 +396,39 @@ class ResultView(discord.ui.View):
 
     @discord.ui.button(label="复仇", style=discord.ButtonStyle.success, custom_id="rpsarena_revenge")
     async def revenge(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.offer_id is not None:
+            # Second press: take the outstanding request back.
+            button.disabled = True
+            await interaction.response.edit_message(view=self)
+            try:
+                await self.cog._revenge_cancelled(interaction, self)
+            finally:
+                # This popup has served its purpose; drop it from the safety net.
+                self.cog._discard_view(self)
+            return
+        # First press: send the offer, then this very button turns into 取消复仇.
         button.disabled = True
         button.style = discord.ButtonStyle.gray
         await interaction.response.edit_message(view=self)
         try:
-            await self.cog._revenge_clicked(interaction, self)
+            self.offer_id = await self.cog._revenge_clicked(interaction, self)
         finally:
-            # This popup has served its purpose; drop it from the safety net.
-            self.cog._discard_view(self)
+            if self.offer_id is None:
+                # Nothing went out (or it failed mid-delivery); the popup is done.
+                self.cog._discard_view(self)
+        if self.offer_id is not None:
+            button.disabled = False
+            button.label = "取消复仇"
+            button.style = discord.ButtonStyle.danger
+            # Re-attach the view: the pending note below stripped it from the
+            # message a moment ago. A successful re-attach also re-arms the view
+            # timeout from flip time; if the edit fails the popup may grey out
+            # via on_timeout while the offer is still live — harmless, since the
+            # offer itself still expires on schedule.
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                log.debug("rpsarena: could not re-attach the cancel button")
 
     async def on_timeout(self) -> None:
         self.cog._discard_view(self)
@@ -420,10 +477,13 @@ class RevengeResponseView(discord.ui.View):
     async def on_timeout(self) -> None:
         self.cog._discard_view(self)
         await self.cog._grey_dialog(self)
-def _lobby_link(guild_id: int, data: dict) -> discord.ui.Button:
+def _lobby_link(
+    guild_id: int, data: dict, *, row: Optional[int] = None
+) -> discord.ui.Button:
     return discord.ui.Button(
         label="返回大厅",
         url=f"https://discord.com/channels/{guild_id}/{data['channel_id']}/{data['message_id']}",
+        row=row,
     )
 
 
@@ -432,14 +492,16 @@ class InvitationView(discord.ui.View):
         super().__init__(timeout=wait + 5)
         self.cog = cog
         self.token = token
-        self.add_item(_lobby_link(guild_id, data))
+        # The link drops to its own row: with the two action buttons above it,
+        # the old single row no longer fits recent mobile button metrics.
+        self.add_item(_lobby_link(guild_id, data, row=1))
 
-    @discord.ui.button(label="接受挑战", style=discord.ButtonStyle.green)
+    @discord.ui.button(label="接受", style=discord.ButtonStyle.green)
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         await self.cog._accept(interaction, self.token)
 
-    @discord.ui.button(label="取消挑战", style=discord.ButtonStyle.gray)
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.gray)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         reply = await self.cog._cancel_pending(interaction.guild, interaction.user.id, self.token)
@@ -576,11 +638,11 @@ class HubHomeView(HubView):
 
 
 class HubProfileView(HubView):
-    @discord.ui.button(label="每日领取", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_claim")
+    @discord.ui.button(label="每日", style=discord.ButtonStyle.green, custom_id="rpsarena_hub_claim")
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_claim(interaction, self)
 
-    @discord.ui.button(label="取消挑战", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_cancel")
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.gray, custom_id="rpsarena_hub_cancel")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._hub_cancel(interaction, self)
 
@@ -706,6 +768,7 @@ class RPSArena(commands.Cog):
             bridge_tables={},
             witch_table={},
             message_ttl=DEFAULT_TTL,
+            season_final={},
         )
         self.config.register_member(
             rating=START_RATING,
@@ -719,6 +782,7 @@ class RPSArena(commands.Cog):
             witch_win_streak=0,
             witch_loss_streak=0,
             witch_best_win_streak=0,
+            stat_day=0,
         )
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
@@ -1058,6 +1122,9 @@ class RPSArena(commands.Cog):
         # A retired offer kills its dialog: a stale button must never answer a
         # newer offer that reused the key.
         await self._retire_dialog(offer.get("response_view"))
+        # The loser's 取消复仇 button dies with the offer as well — greyed like
+        # the dialog above, so 赛季结算/关闭天梯 leaves no live button behind.
+        await self._retire_dialog(offer.get("result_view"))
 
     async def _forget_revenges(self, guild_id: int) -> None:
         for key in [key for key in self._revenges if key[0] == guild_id]:
@@ -1108,10 +1175,22 @@ class RPSArena(commands.Cog):
         except Exception:
             return 0
         # A TTL below the gameplay windows would delete live throw prompts and
-        # revenge dialogs; clamp instead of trusting the stored value.
+        # revenge dialogs; clamp instead of trusting the stored value. The ceiling
+        # matters too: a hand-edited value must not arm hours-long deletion tasks.
         if 0 < ttl < MIN_TTL:
             return MIN_TTL
+        if ttl > MAX_TTL:
+            return MAX_TTL
         return ttl
+
+    @staticmethod
+    def _popup_ttl(guild_ttl: int) -> int:
+        """Lifetime for the post-match result popups. Both revenge windows live
+        inside it (see REVENGE_POPUP_TTL); the guild policy is respected where
+        it can be: 0 still means never auto-delete, anything longer stands."""
+        if guild_ttl <= 0:
+            return 0
+        return max(guild_ttl, REVENGE_POPUP_TTL)
 
     def _schedule_delete(self, message, guild: discord.Guild, state_key=None) -> None:
         """Arm the TTL timer for a public message. The panel is exempt: nothing
@@ -1167,20 +1246,22 @@ class RPSArena(commands.Cog):
     ) -> None:
         """Delete an ephemeral message after the TTL. Ephemeral cleanup rides the
         interaction webhook, so it stops working once the token expires; a miss is fine.
-        A caller may pass a shorter ttl; the guild's 0 (disabled) setting still wins.
-        Re-arming the same handle replaces its previous timer instead of racing it."""
+        An explicit ttl overrides the guild setting — transient notices use it to
+        vanish faster than the guild-wide policy (which also clamps at MIN_TTL,
+        far above their short lifetime). Re-arming the same handle replaces its
+        previous timer instead of racing it."""
         key = self._ttl_handle_key(handle)
         if key is not None:
             previous = self._ttl_ephemeral_tasks.pop(key, None)
             if previous is not None and previous is not asyncio.current_task():
                 previous.cancel()
         guild = getattr(interaction, "guild", None)
-        configured = await self._guild_ttl(guild)
-        if configured <= 0:
+        if ttl is None:
+            ttl = await self._guild_ttl(guild)
+        if ttl <= 0:
             return
-        delay = configured if ttl is None else min(configured, int(ttl))
         task = asyncio.create_task(
-            self._ttl_ephemeral_sweep(interaction, handle, delay)
+            self._ttl_ephemeral_sweep(interaction, handle, ttl)
         )
         if key is not None:
             self._ttl_ephemeral_tasks[key] = task
@@ -1203,8 +1284,13 @@ class RPSArena(commands.Cog):
         except Exception:
             log.debug("rpsarena: ephemeral cleanup skipped")
 
-    async def _revenge_note(self, guild: discord.Guild, offer: dict, text: str) -> None:
-        """Append a status line to the loser's result popup, falling back to a followup."""
+    async def _revenge_note(
+        self, guild: discord.Guild, offer: dict, text: str, *, popup_only: bool = False
+    ) -> None:
+        """Append a status line to the loser's result popup, falling back to a followup.
+        popup_only skips the fallback: the decline path sends its own single direct
+        prompt (with REVENGE_NOTICE_TTL), so a failed popup edit cannot make the
+        loser see the rejection twice."""
         embed = offer.get("loser_embed")
         handle = offer.get("loser_popup")
         if embed is not None:
@@ -1215,12 +1301,44 @@ class RPSArena(commands.Cog):
                 return
         except Exception:
             log.debug("rpsarena: could not edit the loser popup")
+        if popup_only:
+            return
         interaction = offer.get("loser_interaction")
         if interaction is not None:
             try:
                 await interaction.followup.send(text, ephemeral=True)
             except Exception:
                 log.debug("rpsarena: could not reach the revenge loser")
+
+    async def _winner_note(self, offer: dict, text: str) -> None:
+        """Tell the winner something about the offer: append it to their confirm
+        dialog (buttons disabled) when that is still around, else a fresh followup.
+        Either way the notice is transient and self-deletes after
+        REVENGE_NOTICE_TTL seconds."""
+        dialog = offer.get("response_view")
+        handle = dialog.message if dialog is not None else None
+        embed = offer.get("confirm_embed")
+        interaction = offer.get("winner_interaction")
+        if dialog is not None:
+            for child in dialog.children:
+                child.disabled = True
+        if embed is not None:
+            embed.description = (embed.description or "") + f"\n{text}"
+        if handle is not None:
+            try:
+                await handle.edit(embed=embed, view=dialog)
+            except Exception:
+                log.debug("rpsarena: could not edit the revenge dialog")
+            else:
+                await self._ttl_ephemeral(interaction, handle, ttl=REVENGE_NOTICE_TTL)
+                return
+        if interaction is not None:
+            try:
+                notice = await interaction.followup.send(text, ephemeral=True)
+            except Exception:
+                log.debug("rpsarena: could not reach the revenge winner")
+            else:
+                await self._ttl_ephemeral(interaction, notice, ttl=REVENGE_NOTICE_TTL)
 
     def _panel_channel(self, guild: discord.Guild, data: dict):
         return guild.get_channel(int(data.get("channel_id") or 0))
@@ -1247,7 +1365,11 @@ class RPSArena(commands.Cog):
     async def _embed(self, guild: discord.Guild, data: dict) -> discord.Embed:
         currency = await bank.get_currency_name(guild)
         embed = discord.Embed(title="桃桃市 · 地下赌场", color=discord.Color.gold())
-        rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
+        rows = _standings(
+            await self.config.all_members(guild),
+            int(data.get("season") or 0),
+            _beijing_day(time.time()),
+        )
         top = f"<@{rows[0][0]}> {rows[0][1]} 分 {_tier(rows[0][1])}" if rows else "虚位以待"
         embed.add_field(name="榜首", value=top, inline=True)
         embed.add_field(
@@ -1409,15 +1531,19 @@ class RPSArena(commands.Cog):
                     view = self._track_view(
                         NextChallengeView(self, _lobby_link(guild.id, data))
                     )
+                message = None
                 try:
                     message = await channel.fetch_message(record["message_id"])
                     await message.edit(embed=embed, view=view)
-                    # The closing edit is the invitation's last activity: TTL follows.
-                    self._schedule_delete(message, guild)
                 except discord.NotFound:
                     continue
                 except Exception:
                     log.exception("rpsarena: could not close invitation %s", record["message_id"])
+                if message is not None:
+                    # The closing edit is the invitation's last activity: TTL follows.
+                    # Armed even when the edit failed, so the public buttons cannot
+                    # stay live forever on a flaky close.
+                    self._schedule_delete(message, guild)
         except Exception:
             log.exception("rpsarena: could not close invitations in guild %s", guild.id)
 
@@ -1891,7 +2017,12 @@ class RPSArena(commands.Cog):
                 self._match_messages.pop(token, None)
                 return  # settled, paid or refunded by another path; never pay twice
             loser_id = p2 if winner_id == p1 else p1
-            season = int(data.get("season") or 0)
+            closing = int(data.get("season") or 0)
+            # A match that lands after the boundary but before the settlement
+            # already belongs to the next season: it is rated from the starting
+            # ratings and stamped for that season, while the closing season
+            # ranks on the pre-boundary snapshots taken below.
+            season = _live_season(closing, int(data.get("season_end") or 0))
             winner_cfg = self.config.member_from_ids(guild.id, winner_id)
             loser_cfg = self.config.member_from_ids(guild.id, loser_id)
             winner_data = await winner_cfg.all()
@@ -1901,14 +2032,31 @@ class RPSArena(commands.Cog):
             # A rating left over from an earlier season was already reset in the summary.
             winner_rating = int(winner_data.get("rating") or 0)
             winner_wins = int(winner_data.get("wins") or 0)
+            winner_losses = int(winner_data.get("losses") or 0)
             if int(winner_data.get("season") or 0) != season:
                 winner_rating = START_RATING
-                winner_wins = 0
             loser_rating = int(loser_data.get("rating") or 0)
             loser_losses = int(loser_data.get("losses") or 0)
+            loser_wins = int(loser_data.get("wins") or 0)
             if int(loser_data.get("season") or 0) != season:
                 loser_rating = START_RATING
+            # The season number only moves when the settlement lands, so the day
+            # mark is what zeroes the counters the moment the day has rolled
+            # over: a record last written yesterday starts this day from zero
+            # (the stale half of an adopted record is dropped with it).
+            today = _beijing_day(time.time())
+            if int(winner_data.get("season") or 0) != season or int(
+                winner_data.get("stat_day") or 0
+            ) != today:
+                winner_wins = 0
+                winner_losses = 0
+                winner_games = 0
+            if int(loser_data.get("season") or 0) != season or int(
+                loser_data.get("stat_day") or 0
+            ) != today:
                 loser_losses = 0
+                loser_wins = 0
+                loser_games = 0
             winner_new, loser_new = _elo_pair(winner_rating, loser_rating)
             delta = winner_new - winner_rating
             currency = await bank.get_currency_name(guild)
@@ -1924,27 +2072,64 @@ class RPSArena(commands.Cog):
                 # The final public text, so recovery can rewrite a message left behind.
                 "text": final,
             }
-            matches = dict(data["matches"])
+            # Re-read the guild group right before the write: the lock does not
+            # cover unlocked writers (e.g. the 消息清除 command), and spreading the
+            # snapshot from above would silently revert what they saved mid-settle.
+            fresh = await cfg.all()
+            matches = dict(fresh["matches"])
             matches[token] = verdict
             # Verdict, text, prize and pool fee are one write, so the fee can never be added
             # twice and _reconcile can tell a prize that is still owed from one already paid.
             await cfg.set(
                 {
-                    **data,
+                    **fresh,
                     "matches": matches,
-                    "pool": int(data.get("pool") or 0) + fee,
+                    "pool": int(fresh.get("pool") or 0) + fee,
                 }
             )
+            # The closing season must still rank on the pre-boundary record, so
+            # the first post-boundary write of each participant moves that record
+            # into the snapshot (this match's Elo delta and counters stay out of
+            # the closing ranking). A record already stamped for the next season
+            # was written after the boundary and has its snapshot. The row keeps
+            # the record's own season stamp: a member whose last write was an
+            # earlier season was not a participant before midnight, and this
+            # match must not enroll them into the closing ranking either.
+            if season != closing:
+                boundary_rows = dict(data.get("season_final") or {})
+                for member_id, member_data in (
+                    (winner_id, winner_data),
+                    (loser_id, loser_data),
+                ):
+                    if (
+                        int(member_data.get("season") or 0) != season
+                        and str(member_id) not in boundary_rows
+                    ):
+                        boundary_rows[str(member_id)] = {
+                            "rating": int(member_data.get("rating") or 0),
+                            "games": _games_played(member_data, closing),
+                            "wins": int(member_data.get("wins") or 0),
+                            "losses": int(member_data.get("losses") or 0),
+                            "season": int(member_data.get("season") or 0),
+                        }
+                if boundary_rows != (data.get("season_final") or {}):
+                    await cfg.season_final.set(boundary_rows)
             # Only the ladder keys are written: a whole-group write from these reads would
             # revert claim_day and anything else written while the match was running.
+            # wins/losses/games carry their freshly computed day values, so a day
+            # rollover zeroes the stale half in the same writes that add this match.
             await winner_cfg.rating.set(winner_new)
             await winner_cfg.wins.set(winner_wins + 1)
+            await winner_cfg.losses.set(winner_losses)
             await winner_cfg.games.set(winner_games + 1)
             await winner_cfg.season.set(season)
+            await winner_cfg.stat_day.set(today)
             await loser_cfg.rating.set(loser_new)
             await loser_cfg.losses.set(loser_losses + 1)
+            await loser_cfg.wins.set(loser_wins)
             await loser_cfg.games.set(loser_games + 1)
             await loser_cfg.season.set(season)
+            await loser_cfg.stat_day.set(today)
             try:
                 await bank.deposit_credits(_bank_member(guild, winner_id), prize)
             except Exception:
@@ -2689,7 +2874,11 @@ class RPSArena(commands.Cog):
     ) -> str:
         if data is None:
             data = await self.config.guild(guild).all()
-        rows = _standings(await self.config.all_members(guild), int(data.get("season") or 0))
+        rows = _standings(
+            await self.config.all_members(guild),
+            int(data.get("season") or 0),
+            _beijing_day(time.time()),
+        )
         lines = [_rank_line(index + 1, *row) for index, row in enumerate(rows[:10])]
         own = next((index for index, row in enumerate(rows) if row[0] == user_id), None)
         if own is None:
@@ -2753,9 +2942,17 @@ class RPSArena(commands.Cog):
         member_data = await member_cfg.all()
         if int(member_data.get("season") or 0) == season:
             rating = int(member_data.get("rating") or 0)
-            wins = int(member_data.get("wins") or 0)
-            losses = int(member_data.get("losses") or 0)
-            games = _games_played(member_data, season)
+            if int(member_data.get("stat_day") or 0) == _beijing_day(time.time()):
+                wins = int(member_data.get("wins") or 0)
+                losses = int(member_data.get("losses") or 0)
+                games = _games_played(member_data, season)
+            else:
+                # The counters belong to an earlier day: the season number only
+                # moves when the settlement lands, so the day mark is what
+                # zeroes them the moment the day has rolled over.
+                wins = 0
+                losses = 0
+                games = 0
         else:
             rating = START_RATING
             wins = 0
@@ -4025,12 +4222,29 @@ class RPSArena(commands.Cog):
                         "failed": not cleared,
                     }
                 else:
-                    season = int(data.get("season") or 0)
+                    # A table decided after the boundary but before the
+                    # settlement already belongs to the next season, exactly
+                    # like a match decided there.
+                    now = time.time()
+                    season = _live_season(
+                        int(data.get("season") or 0),
+                        int(data.get("season_end") or 0),
+                        now,
+                    )
                     seats = []
+                    base = {}
                     for player_id in players:
                         member_data = await self.config.member_from_ids(
                             guild.id, player_id
                         ).all()
+                        # The ladder record as it stands before the table. When
+                        # the table was decided after the boundary, the closing
+                        # season ranks on this record and not on what the table
+                        # writes.
+                        base[str(player_id)] = {
+                            key: int(member_data.get(key) or 0)
+                            for key in ("rating", "games", "wins", "losses", "season")
+                        }
                         rating = int(member_data.get("rating") or 0)
                         wins = int(member_data.get("wins") or 0)
                         losses = int(member_data.get("losses") or 0)
@@ -4063,13 +4277,26 @@ class RPSArena(commands.Cog):
                     text = self._bridge_final_text(entries, fee, leftover, currency)
                     verdict = {
                         "players": players,
+                        # Where the table belongs was decided the moment the
+                        # result came out: the season it was rated for and the
+                        # day it landed on. The commit replays these two stamps
+                        # without looking at the clock, so a payout retried
+                        # after the boundary or the next day leaves the table
+                        # where it was decided.
                         "season": season,
+                        "day": _beijing_day(now),
                         "ratings": ratings_map,
+                        # The pre-table record: the closing season's snapshot
+                        # when the table belongs to the next season. Every seat
+                        # is photographed from here, so the snapshot is the
+                        # same for a seat an interrupted attempt had already
+                        # written.
+                        "base": base,
                         "payouts": entries,
                         "fee": int(fee),
                         "leftover": int(leftover),
                         "text": text,
-                        "at": time.time(),
+                        "at": now,
                     }
                     record = {
                         **record,
@@ -4145,10 +4372,11 @@ class RPSArena(commands.Cog):
     async def _bridge_commit_locked(
         self, guild: discord.Guild, token: str
     ) -> dict:
-        """Finish a table whose verdict is already written: replay the absolute
-        member values and pay the payout rows once. A cleared table stays stored
-        until _finish_bridge_outcome attempted its settlement panel. The caller
-        holds the guild lock."""
+        """Finish a table whose verdict is already written: replay the member
+        values exactly where the verdict says the table belongs, commit the fee
+        and the payout rows once, and pay them. A committed table only owes its
+        payout. A cleared table stays stored until _finish_bridge_outcome
+        attempted its settlement panel. The caller holds the guild lock."""
         cfg = self.config.guild(guild)
         tables = dict(await cfg.bridge_tables() or {})
         record = tables.get(token)
@@ -4169,41 +4397,164 @@ class RPSArena(commands.Cog):
                 "cleared": False,
                 "failed": True,
             }
-        season = int(verdict.get("season") or 0)
-        for member_id, row in (verdict.get("ratings") or {}).items():
-            member_cfg = self.config.member_from_ids(guild.id, int(member_id))
-            await member_cfg.rating.set(int(row.get("rating") or 0))
-            await member_cfg.games.set(int(row.get("games") or 0))
-            await member_cfg.wins.set(int(row.get("wins") or 0))
-            await member_cfg.losses.set(int(row.get("losses") or 0))
-            await member_cfg.season.set(season)
         text = str(record.get("text") or verdict.get("text") or "")
-        if not record.get("committed"):
-            fresh = await cfg.all()
-            current = (fresh.get("bridge_tables") or {}).get(token)
-            if current is None:
-                return {
-                    "token": token,
-                    "record": record,
-                    "text": text,
-                    "cleared": True,
-                    "failed": False,
+        if record.get("committed"):
+            # The commit write landed: every member value is final and only the
+            # payout can still be owed. A retry replays nothing, whatever the
+            # clock says by then.
+            return await self._bridge_pay_locked(guild, token, record, text)
+        # The season number only moves when the settlement lands, so a table
+        # decided after the boundary but before it already belongs to the next
+        # season, exactly like a match decided there.
+        closing = int(await cfg.season() or 0)
+        rewritten = False
+        if verdict.get("day"):
+            # The verdict carries the season it was rated for and the day it was
+            # decided on: the commit lands the table exactly there, whenever it
+            # runs. Its rows were rated for that season when the result came out.
+            season = int(verdict.get("season") or 0)
+            today = int(verdict.get("day") or 0)
+        else:
+            # A verdict from before these stamps is settled by the clock. When
+            # the commit lands in another season than the verdict was rated for
+            # (interrupted before the boundary, committed after it), the table
+            # lands as the new season's first game on the starting ratings: a
+            # verdict that old cannot be rated again, so it counts the games
+            # only, and the closing season's counters are dropped.
+            today = _beijing_day(time.time())
+            season = _live_season(closing, int(await cfg.season_end() or 0))
+            if season != closing and int(verdict.get("season") or 0) != season:
+                verdict["season"] = season
+                for member_id, row in (verdict.get("ratings") or {}).items():
+                    verdict["ratings"][member_id] = {
+                        **row,
+                        "rating": START_RATING,
+                        "games": 1 if int(row.get("games") or 0) else 0,
+                        "wins": 0,
+                        "losses": 0,
+                    }
+                rewritten = True
+        season_due = season != closing
+        # Pass 1 computes every member's effective row. The row holds the absolute
+        # values as of the verdict, but only a member already written on the day
+        # the table was decided may keep them: otherwise the replay would
+        # resurface an earlier day's counters, so the stale base is cut and this
+        # table lands as the day's first game (a bridge table adds exactly one
+        # game and never a win or a loss). The cut values are rewritten into
+        # the verdict row itself.
+        # No ordering check is needed: while the table stays stored, _player_busy
+        # locks every seat out of any other match, and the entry points refuse new
+        # games after the boundary, so a retry only sees a record as of the
+        # verdict day or older.
+        final_map = dict(await cfg.season_final() or {})
+        base = verdict.get("base") or {}
+        rows = {}
+        snapshot = {}
+        trimmed = False
+        for member_id, row in (verdict.get("ratings") or {}).items():
+            member_data = await self.config.member_from_ids(guild.id, int(member_id)).all()
+            member_day = int(member_data.get("stat_day") or 0)
+            if member_day == today:
+                games = int(row.get("games") or 0)
+                wins = int(row.get("wins") or 0)
+                losses = int(row.get("losses") or 0)
+            else:
+                games = 1 if int(row.get("games") or 0) else 0
+                wins = 0
+                losses = 0
+                verdict["ratings"][member_id] = {
+                    **row,
+                    "games": games,
+                    "wins": wins,
+                    "losses": losses,
                 }
-            fresh_tables = dict(fresh.get("bridge_tables") or {})
-            fresh_tables[token] = {**current, "committed": True}
-            # One write carries the fee, the payout rows and the committed mark,
-            # so a retry can never add the fee or the rows a second time.
-            await cfg.set(
-                {
-                    **fresh,
-                    "pool": int(fresh.get("pool") or 0)
-                    + int(verdict.get("fee") or 0)
-                    + int(verdict.get("leftover") or 0),
-                    "payouts": list(fresh.get("payouts") or [])
-                    + [dict(entry) for entry in (verdict.get("payouts") or [])],
-                    "bridge_tables": fresh_tables,
-                }
+                trimmed = True
+            rows[member_id] = {
+                "games": games,
+                "wins": wins,
+                "losses": losses,
+                "cut": member_day != today,
+            }
+            if season_due and str(member_id) not in final_map:
+                # The pre-boundary record is what the closing season must rank
+                # on; this table's own result stays in the new season's data.
+                # It is the record the verdict kept from before the table, so
+                # every seat is photographed the same way even when an earlier
+                # attempt had already written some of them. The snapshot keeps
+                # the record's own season stamp, so a member who never played
+                # the closing season (an older season's stamp, or a fresh 0) is
+                # photographed as the non-participant they were before midnight
+                # instead of being enrolled by this table.
+                before = base.get(str(member_id))
+                if before is None and member_day != today:
+                    # A verdict from before the record was kept still finds the
+                    # member's record untouched by the table.
+                    before = member_data
+                if before is not None:
+                    snapshot[str(member_id)] = {
+                        "rating": int(before.get("rating") or 0),
+                        "games": _games_played(before, closing),
+                        "wins": int(before.get("wins") or 0),
+                        "losses": int(before.get("losses") or 0),
+                        "season": int(before.get("season") or 0),
+                    }
+        # Persist the rewritten rows before any member key is touched: pass 2
+        # replays exactly these values, so a commit interrupted anywhere (payout
+        # left unpaid, process killed mid-writes) re-reads the same absolute
+        # rows on retry and the day cut stays idempotent.
+        if trimmed or rewritten:
+            tables = dict(await cfg.bridge_tables() or {})
+            if tables.get(token) is not None:
+                tables[token] = {**tables[token], "verdict": verdict}
+                await cfg.bridge_tables.set(tables)
+        if snapshot:
+            final_map.update(snapshot)
+            await cfg.season_final.set(final_map)
+        # Pass 2 applies the effective rows computed above.
+        for member_id, row in rows.items():
+            member_cfg = self.config.member_from_ids(guild.id, int(member_id))
+            await member_cfg.rating.set(
+                int(verdict["ratings"][member_id].get("rating") or 0)
             )
+            await member_cfg.games.set(row["games"])
+            await member_cfg.wins.set(row["wins"])
+            await member_cfg.losses.set(row["losses"])
+            await member_cfg.season.set(season)
+            if row["cut"]:
+                await member_cfg.stat_day.set(today)
+        fresh = await cfg.all()
+        current = (fresh.get("bridge_tables") or {}).get(token)
+        if current is None:
+            return {
+                "token": token,
+                "record": record,
+                "text": text,
+                "cleared": True,
+                "failed": False,
+            }
+        fresh_tables = dict(fresh.get("bridge_tables") or {})
+        fresh_tables[token] = {**current, "committed": True}
+        # One write carries the fee, the payout rows and the committed mark,
+        # so a retry can never add the fee or the rows a second time.
+        await cfg.set(
+            {
+                **fresh,
+                "pool": int(fresh.get("pool") or 0)
+                + int(verdict.get("fee") or 0)
+                + int(verdict.get("leftover") or 0),
+                "payouts": list(fresh.get("payouts") or [])
+                + [dict(entry) for entry in (verdict.get("payouts") or [])],
+                "bridge_tables": fresh_tables,
+            }
+        )
+        return await self._bridge_pay_locked(guild, token, record, text)
+
+    async def _bridge_pay_locked(
+        self, guild: discord.Guild, token: str, record: dict, text: str
+    ) -> dict:
+        """Pay the ledger a committed table's rows were appended to, and return
+        the table's outcome. The caller holds the guild lock."""
+        cfg = self.config.guild(guild)
         fresh = await cfg.all()
         # Always pay the current ledger, never a copy held by this table.
         _paid, _codes, notes, cleared = await self._pay_payouts(
@@ -4353,7 +4704,12 @@ class RPSArena(commands.Cog):
         p2 = int(match["p2"])
         loser_id = p2 if winner_id == p1 else p1
         stake = int(match["stake"])
-        season = int(await self.config.guild(guild).season() or 0)
+        cfg = self.config.guild(guild)
+        # A match that landed after the boundary is already the next season's
+        # result: the rank and rating shown are that season's.
+        season = _live_season(
+            int(await cfg.season() or 0), int(await cfg.season_end() or 0)
+        )
         # Normalize at the boundary: the member keys' type depends on the driver.
         raw_members = await self.config.all_members(guild)
         members = {int(member_id): data for member_id, data in raw_members.items()}
@@ -4397,6 +4753,10 @@ class RPSArena(commands.Cog):
         winner_side = p1_interaction if winner_id == p1 else p2_interaction
         for viewer_id in (winner_id, loser_id):
             side = p1_interaction if viewer_id == p1 else p2_interaction
+            # Every popup owns its embed copy: revenge notes mutate view.embed in
+            # place, and a shared instance would leak the loser's private notes
+            # into the winner's message on any later re-edit.
+            viewer_embed = embed.copy()
             view = ResultView(
                 self,
                 key,
@@ -4405,13 +4765,12 @@ class RPSArena(commands.Cog):
                 stake,
                 viewer_id,
                 can_revenge,
-                side,
                 winner_side,
             )
             self._revenge_views.add(view)
             try:
                 handle = await side.followup.send(
-                    embed=embed, view=view, ephemeral=True
+                    embed=viewer_embed, view=view, ephemeral=True
                 )
             except (discord.HTTPException, discord.InteractionResponded):
                 log.warning(
@@ -4422,12 +4781,20 @@ class RPSArena(commands.Cog):
                 self._revenge_views.discard(view)
                 continue
             view.message = handle
-            view.embed = embed
-            await self._ttl_ephemeral(side, handle)
+            view.embed = viewer_embed
+            # The popup can flip into its cancel form as late as REVENGE_TIMEOUT
+            # from now and the offer then lives another one; a clearing policy
+            # shorter than both windows must not sweep the button mid-offer.
+            await self._ttl_ephemeral(
+                side, handle, ttl=self._popup_ttl(await self._guild_ttl(guild))
+            )
 
     async def _revenge_expire(self, guild: discord.Guild, key: Tuple[int, int]) -> None:
         try:
             await asyncio.sleep(REVENGE_TIMEOUT)
+            # Contract: this check-and-flip block must stay await-free. The accept
+            # path claims an offer synchronously under the guild lock; an await in
+            # here would let a late expiry race that claim.
             offer = self._revenges.get(key)
             if offer is None or offer.get("status") != "offered":
                 return
@@ -4439,6 +4806,7 @@ class RPSArena(commands.Cog):
                 self._revenges.pop(key, None)
             offer.pop("expire_task", None)
             await self._retire_dialog(offer.get("response_view"))
+            self._discard_view(offer.get("result_view"))
             await self._revenge_note(guild, offer, "对方未回应，复仇申请已过期。")
         except asyncio.CancelledError:
             raise
@@ -4447,20 +4815,33 @@ class RPSArena(commands.Cog):
 
     async def _revenge_clicked(
         self, interaction: discord.Interaction, view: ResultView
-    ) -> None:
+    ) -> Optional[str]:
         """The loser pressed 复仇. Register an in-memory offer (no money has moved yet)
-        and hand the winner a live accept/decline dialog."""
+        and hand the winner a live accept/decline dialog. Returns the offer id so the
+        pressed button can flip into 取消复仇 — or None when nothing went out, in
+        which case the popup is spent. A racing double press reuses the live offer's
+        id so the button still ends up in its cancel form."""
         guild = interaction.guild
         if guild is None:
-            return
+            return None
         key = view.key
-        if self._revenges.get(key) is not None:
-            return  # a double press raced the edit; the request is already out
+        offer = self._revenges.get(key)
+        if offer is not None:
+            # A double press raced the edit; the request is already out. Only the
+            # popup that sent the offer may adopt its id: with two matches ending
+            # in quick succession, another popup of the same loser must not flip
+            # into a cancel button bound to someone else's offer.
+            if offer.get("result_view") is view:
+                return offer.get("id")
+            return None
         cfg = self.config.guild(guild)
         error = ""
         async with self._lock(guild):
-            if self._revenges.get(key) is not None:
-                return
+            offer = self._revenges.get(key)
+            if offer is not None:
+                if offer.get("result_view") is view:
+                    return offer.get("id")
+                return None
             if self._unloaded:
                 error = "天梯正在重启，请稍后再试。"
             else:
@@ -4495,7 +4876,7 @@ class RPSArena(commands.Cog):
             if error:
                 handle = await interaction.followup.send(error, ephemeral=True)
                 await self._ttl_ephemeral(interaction, handle)
-                return
+                return None
             offer_id = secrets.token_hex(8)
             response_view = RevengeResponseView(self, key, offer_id, view.winner_id)
             offer = {
@@ -4510,6 +4891,9 @@ class RPSArena(commands.Cog):
                 "loser_interaction": interaction,
                 "winner_interaction": view.winner_side,
                 "response_view": response_view,
+                # The popup that sent this offer; its flipped button may take the
+                # request back while it pends.
+                "result_view": view,
             }
             self._revenges[key] = offer
             offer["expire_task"] = asyncio.create_task(self._revenge_expire(guild, key))
@@ -4524,6 +4908,7 @@ class RPSArena(commands.Cog):
             ),
             color=discord.Color.orange(),
         )
+        offer["confirm_embed"] = confirm
         try:
             handle = await offer["winner_interaction"].followup.send(
                 embed=confirm, view=response_view, ephemeral=True
@@ -4539,9 +4924,48 @@ class RPSArena(commands.Cog):
                     offer["status"] = "failed"
                     await self._retire_offer(key, offer)
             await self._revenge_note(guild, offer, "无法联系对方，复仇未送达。")
-            return
+            return None
         response_view.message = handle
+        # Plain guild TTL with the MIN_TTL floor: it can fire no earlier than
+        # the offer's own expiry (MIN_TTL >= REVENGE_TIMEOUT), and the expiry
+        # task — created before this send — greys the buttons first. See the
+        # coupling note at MIN_TTL.
         await self._ttl_ephemeral(offer["winner_interaction"], handle)
+        return offer_id
+
+    async def _revenge_cancelled(
+        self, interaction: discord.Interaction, view: ResultView
+    ) -> None:
+        """The loser pressed 取消复仇: tear the pending offer down and tell the
+        winner their request was withdrawn."""
+        guild = interaction.guild
+        if guild is None:
+            return
+        key = view.key
+        async with self._lock(guild):
+            offer = self._revenges.get(key)
+            # Only the offer this popup sent may be cancelled here, and only
+            # while it still awaits a response: a concurrent accept wins the race.
+            if (
+                offer is None
+                or offer.get("id") != view.offer_id
+                or offer.get("status") != "offered"
+                or offer.get("result_view") is not view
+            ):
+                await self._reply(interaction, "该复仇申请已失效。")
+                # The popup was re-attached before the cancel raced and lost;
+                # strip the dead button so it cannot linger until the popup TTL.
+                # A losing race against accept/expire gets its own note a moment
+                # later, which strips the view again either way.
+                try:
+                    await interaction.edit_original_response(view=None)
+                except Exception:
+                    log.debug("rpsarena: could not strip the stale popup")
+                return
+            offer["status"] = "cancelled"
+            await self._retire_offer(key, offer)
+        await self._revenge_note(guild, offer, "已取消复仇申请。")
+        await self._winner_note(offer, "败方已取消复仇申请。")
 
     async def _revenge_responded(
         self,
@@ -4556,6 +4980,10 @@ class RPSArena(commands.Cog):
         if not accept:
             declined = None
             offer = self._revenges.get(key)
+            # Contract: the check-and-flip part (get → id/status checks → status
+            # set) must stay await-free. The accept path claims an offer
+            # synchronously under the guild lock; an await before the flip would
+            # let decline race that claim. Teardown awaits come after it.
             if (
                 offer is not None
                 and offer.get("status") == "offered"
@@ -4566,7 +4994,25 @@ class RPSArena(commands.Cog):
                 declined = offer
                 await self._retire_offer(key, offer)
             if declined is not None:
-                await self._revenge_note(guild, declined, "对方拒绝了您的复仇申请。")
+                # Touch the popup only — the direct prompt below is the single
+                # ephemeral copy, so a failed popup edit cannot duplicate it.
+                await self._revenge_note(
+                    guild, declined, "对方拒绝了您的复仇申请。", popup_only=True
+                )
+                # The rejection always reaches the loser as a direct prompt,
+                # whether or not the result popup is still around.
+                loser_side = declined.get("loser_interaction")
+                if loser_side is not None:
+                    try:
+                        handle = await loser_side.followup.send(
+                            "对方拒绝了您的复仇申请。", ephemeral=True
+                        )
+                    except Exception:
+                        log.debug("rpsarena: could not reach the revenge loser")
+                    else:
+                        await self._ttl_ephemeral(
+                            loser_side, handle, ttl=REVENGE_NOTICE_TTL
+                        )
             else:
                 await self._reply(interaction, "该复仇申请已失效。")
             return
@@ -4875,6 +5321,16 @@ class RPSArena(commands.Cog):
                 scheduled = {code for _, _, code, _ in deliveries}
                 payouts = []
                 members = await self.config.all_members(guild)
+                final_map = data.get("season_final") or {}
+                if final_map:
+                    # A participant written after the boundary ranks on the
+                    # snapshot taken before their first post-boundary write, so
+                    # matches that crossed midnight stay out of the closing
+                    # season's ranking; their results live in the new season.
+                    members = {
+                        member_id: final_map.get(str(int(member_id))) or row
+                        for member_id, row in members.items()
+                    }
                 for index, row in enumerate(_standings(members, season)[: len(PRIZES)]):
                     rank = index + 1
                     amount = pool * PRIZES[index] // 100
@@ -4914,6 +5370,9 @@ class RPSArena(commands.Cog):
                         "payouts": payouts,
                         # An open challenge belongs to the season it was made in.
                         "pending": {},
+                        # The closing ranking is done: the boundary snapshots go
+                        # with the season they were taken for.
+                        "season_final": {},
                     }
                 )
                 self._forget_challenges(guild.id)
@@ -5484,7 +5943,10 @@ class RPSArena(commands.Cog):
         )
         winner_data = await self.config.member_from_ids(guild.id, winner).all()
         loser_data = await self.config.member_from_ids(guild.id, loser).all()
-        season = int(await self.config.guild(guild).season() or 0)
+        guild_cfg = self.config.guild(guild)
+        closing = int(await guild_cfg.season() or 0)
+        season = _live_season(closing, int(await guild_cfg.season_end() or 0))
+        today = _beijing_day(time.time())
         loser_win_streak = int(loser_data.get("witch_win_streak") or 0)
         winner_loss_streak = int(winner_data.get("witch_loss_streak") or 0)
         ended, comeback = witch.streak_bonus(loser_win_streak, winner_loss_streak)
@@ -5528,12 +5990,20 @@ class RPSArena(commands.Cog):
             winner_wins = 0
             winner_losses = 0
             winner_games = 0
+        elif int(winner_data.get("stat_day") or 0) != today:
+            winner_wins = 0
+            winner_losses = 0
+            winner_games = 0
         loser_rating = int(loser_data.get("rating") or 0)
         loser_wins = int(loser_data.get("wins") or 0)
         loser_losses = int(loser_data.get("losses") or 0)
         loser_games = _games_played(loser_data, season)
         if int(loser_data.get("season") or 0) != season:
             loser_rating = START_RATING
+            loser_wins = 0
+            loser_losses = 0
+            loser_games = 0
+        elif int(loser_data.get("stat_day") or 0) != today:
             loser_wins = 0
             loser_losses = 0
             loser_games = 0
@@ -5553,6 +6023,23 @@ class RPSArena(commands.Cog):
                 "losses": loser_losses + 1,
             },
         }
+        boundary = {}
+        if season != closing:
+            # A result landing after the boundary belongs to the next season;
+            # the closing ranking must still rank each player's record as it
+            # stood before this game.
+            for member_id, member_data in (
+                (winner, winner_data),
+                (loser, loser_data),
+            ):
+                if int(member_data.get("season") or 0) != season:
+                    boundary[str(member_id)] = {
+                        "rating": int(member_data.get("rating") or 0),
+                        "games": _games_played(member_data, closing),
+                        "wins": int(member_data.get("wins") or 0),
+                        "losses": int(member_data.get("losses") or 0),
+                        "season": int(member_data.get("season") or 0),
+                    }
         text = (
             f"{prefix}毒桃宴散场 · 胜者 <@{winner}> ／ 中毒者 <@{loser}> · 请自罚一杯。\n"
             f"胜者获得 {prize} {currency}，{fee} {currency} 进入奖池。\n"
@@ -5598,7 +6085,9 @@ class RPSArena(commands.Cog):
             "pool_return": 0,
             "pool_returned": False,
             "season": season,
+            "day": today,
             "ratings": ratings,
+            "boundary": boundary,
             "ladder_applied": False,
             "stats": stats,
         }
@@ -5634,6 +6123,25 @@ class RPSArena(commands.Cog):
                 return False
         if not verdict.get("ladder_applied"):
             season = int(verdict.get("season") or 0)
+            day = int(verdict.get("day") or _beijing_day(time.time()))
+            boundary = verdict.get("boundary") or {}
+            if boundary:
+                try:
+                    final_map = dict(await cfg.season_final() or {})
+                    changed = False
+                    for member_id, row in boundary.items():
+                        if str(member_id) not in final_map:
+                            final_map[str(member_id)] = dict(row)
+                            changed = True
+                    if changed:
+                        await cfg.season_final.set(final_map)
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not save the witch boundary snapshot "
+                        "in guild %s",
+                        guild.id,
+                    )
+                    return False
             for member_id, row in (verdict.get("ratings") or {}).items():
                 member_cfg = self.config.member_from_ids(guild.id, int(member_id))
                 try:
@@ -5642,6 +6150,7 @@ class RPSArena(commands.Cog):
                     await member_cfg.wins.set(int(row.get("wins") or 0))
                     await member_cfg.losses.set(int(row.get("losses") or 0))
                     await member_cfg.season.set(season)
+                    await member_cfg.stat_day.set(day)
                 except Exception:
                     log.exception(
                         "rpsarena: could not save the witch ladder stats for %s in guild %s",

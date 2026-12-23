@@ -508,6 +508,7 @@ async def reset(*, balances=None, **overrides):
         "pool": 0,
         "season": 0,
         "season_end": 0,
+        "season_final": {},
         "payouts": [],
         "codes": {},
         "bridge_tables": {},
@@ -537,6 +538,7 @@ async def reset(*, balances=None, **overrides):
         await mcfg.witch_win_streak.set(0)
         await mcfg.witch_loss_streak.set(0)
         await mcfg.witch_best_win_streak.set(0)
+        await mcfg.stat_day.set(0)
 
     await bank.set_currency_name("credits", guild)
     if default_max_balance is not None:
@@ -557,6 +559,8 @@ async def reset(*, balances=None, **overrides):
     rpsarena.WAIT_UNIT = 60
     rpsarena.THROW_TIMEOUT = 20.0
     rpsarena.REVENGE_TIMEOUT = 60.0
+    rpsarena.REVENGE_NOTICE_TTL = 15
+    rpsarena.REVENGE_POPUP_TTL = int(rpsarena.REVENGE_TIMEOUT) * 2 + 1
     rpsarena.MIN_TTL = 60
 
 
@@ -1150,6 +1154,56 @@ async def test_panel_shows_vacant_then_leader():
     assert panel_message.embed.title == "桃桃市 · 地下赌场"
     assert panel_message.embed.description == panel_description()
     assert pending_field() is None
+
+
+async def test_day_rollover_cuts_display_and_next_match():
+    # 赛季结算被拖延时赛季号不动，昨天的记录仍属于当前赛季；日切改由 stat_day
+    # 承担：00:00 一过，展示立即归零，下一局写入时把昨日计数器清零再累加。
+    import rpsarena
+
+    yesterday = rpsarena._beijing_day(time.time()) - 1
+    await reset(season=1)
+    for member_id, (rating, games, wins, losses) in {
+        ALICE: (120, 11, 8, 3),
+        BOB: (16, 1, 1, 0),
+    }.items():
+        mcfg = member_conf(member_id)
+        await mcfg.rating.set(rating)
+        await mcfg.games.set(games)
+        await mcfg.wins.set(wins)
+        await mcfg.losses.set(losses)
+        await mcfg.season.set(1)
+        await mcfg.stat_day.set(yesterday)
+
+    await cog._refresh(guild)
+    assert field_value("榜首") == "虚位以待"
+    content = await cog._leaderboard_text(guild, ALICE)
+    assert "你还没有战绩" in content
+    assert f"<@{ALICE}>" not in content and f"<@{BOB}>" not in content
+    text = await cog._record_text(guild, members[ALICE])
+    assert "本赛季积分 120 分（黄金），0 局 0 胜 0 负。" in text
+
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
+    )
+    await asyncio.wait_for(task, 5)
+    today = rpsarena._beijing_day(time.time())
+    # 胜者 BOB、败者 ALICE：计数器都从昨日的记录清零后重新累加。
+    assert await member_conf(BOB).games() == 1
+    assert await member_conf(BOB).wins() == 1
+    assert await member_conf(BOB).losses() == 0
+    assert await member_conf(BOB).stat_day() == today
+    assert await member_conf(ALICE).games() == 1
+    assert await member_conf(ALICE).wins() == 0
+    assert await member_conf(ALICE).losses() == 1
+    assert await member_conf(ALICE).stat_day() == today
+    # 积分沿用昨日赛内值再按本局增减，并未被重置为初始分。
+    assert await member_conf(ALICE).rating() > 50
+    assert "1 局 0 胜 1 负" in await cog._leaderboard_text(guild, ALICE)
+    assert "1 局 1 胜 0 负" in await cog._leaderboard_text(guild, BOB)
+    assert field_value("榜首").startswith(f"<@{ALICE}>")
 
 
 async def test_both_timeout_refunds():
@@ -1836,6 +1890,25 @@ async def test_throw_view_rejects_non_player():
     assert await balance(BOB) == 1008
 
 
+async def test_picked_prompt_drops_button_row():
+    await reset()
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    view = await wait_throw_view(accept_inter, BOB)
+    pick_inter = FakeInteraction(members[BOB])
+    await press(view, "石头", pick_inter)
+    # The picked prompt re-renders as plain text: a stripped view cannot be
+    # mis-measured into "…" by narrow-phone button layouts.
+    edit = pick_inter.outbox[-1]
+    assert edit["via"] == "response_edit"
+    assert edit["content"] == "你选择了：石头"
+    assert edit["view"] is None
+    await throw(challenge_inter, ALICE, "剪刀")
+    await play_rounds(challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")])
+    await asyncio.wait_for(task, 5)
+    assert await balance(BOB) == 1008
+
+
 async def test_open_creates_panel_and_refuses_while_unsettled():
     await reset()
     challenge_inter = await challenge(ALICE)
@@ -2243,6 +2316,9 @@ async def test_match_in_progress_delays_settlement():
     challenge_inter = await challenge(ALICE)
     task, accept_inter = await accept_start(BOB)
     await throw(accept_inter, BOB, "石头")
+    message = await live_match_message()
+    timer = cog._ttl_tasks.get(message.id)
+    assert timer is not None
     # The boundary passes while the match is live (one started after the boundary is refused).
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     patch_guild_lookup()
@@ -2259,6 +2335,14 @@ async def test_match_in_progress_delays_settlement():
     )
     await asyncio.wait_for(task, 5)
     assert (await state())["pool"] == 102
+    # The card shows the final text. The boundary snapshot is taken in the same
+    # settlement and must never stand in for it.
+    assert message.embed.description == (
+        f"<@{BOB}> 以 2:0 战胜 <@{ALICE}>，赢得 18 credits，2 进入奖池。 "
+        f"<@{BOB}> +16 分，<@{ALICE}> 0 分"
+    )
+    # The final edit re-armed the card's deletion timer.
+    assert cog._ttl_tasks.get(message.id) is not timer
     patch_guild_lookup()
     try:
         await cog._season_tick()
@@ -2267,6 +2351,136 @@ async def test_match_in_progress_delays_settlement():
     data = await state()
     assert data["season"] == 1
     assert data["payouts"] == []
+
+
+async def test_cross_midnight_match_payout_failure_still_closes():
+    # 跨零点对局遇上奖金入账失败：失败提示接在最终文案后面，结算弹窗、赛果公告、
+    # 面板刷新与卡片编辑都不能被跳过，待补发的奖金留给下次启动补发。
+    import rpsarena
+
+    await reset()
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(200, 1)(BOB)
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await throw(accept_inter, BOB, "石头")
+    message = await live_match_message()
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    real_deposit = bank.deposit_credits
+
+    async def deposit(member, amount):
+        raise RuntimeError("storage down")
+
+    bank.deposit_credits = deposit
+    try:
+        await throw(challenge_inter, ALICE, "剪刀")
+        await play_rounds(
+            challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头")]
+        )
+        await asyncio.wait_for(task, 5)
+    finally:
+        bank.deposit_credits = real_deposit
+    final = (
+        f"<@{BOB}> 以 2:0 战胜 <@{ALICE}>，赢得 18 credits，2 进入奖池。 "
+        f"<@{BOB}> +16 分，<@{ALICE}> 0 分"
+    )
+    assert message.embed.description == final + " 奖励发放失败，将在下次启动时补发。"
+    # Everything after the card edit ran as well.
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    assert f"<@{BOB}>  排名 #1" in loser_view.embed.fields[0].value
+    assert any(
+        sent["embed"] is not None and sent["embed"].title == "本场赛果"
+        for sent in channel.sent
+    )
+    # The unpaid verdict stays stored for the retry on the next load.
+    owed = one(await state())
+    assert (owed["winner"], owed["prize"]) == (BOB, 18)
+    assert not owed.get("paid")
+    assert not cog._match_messages
+    assert await balance(BOB) == 990
+    await cog._recover_guild(guild)
+    assert await balance(BOB) == 1008
+    assert (await state())["matches"] == {}
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+    assert (await state())["season"] == 1
+
+
+async def test_cross_midnight_result_belongs_to_the_new_season():
+    # 跨零点才收尾的对局算新赛季的成绩：积分从 0 分起算并盖上新赛季的赛季号，
+    # 收尾赛季按零点前的快照排名发奖；结算落地后个人页、排行榜与下一局都保留它。
+    import rpsarena
+
+    await reset()
+    await set_ranking(200, 1)(ALICE)
+    await set_ranking(150, 1)(BOB)
+    await cog.config.guild(guild).pool.set(100)
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await throw(accept_inter, BOB, "剪刀")
+    await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
+    await throw(challenge_inter, ALICE, "石头")
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    # The season number waits for the settlement, the result does not: both
+    # records are already the next season's, rated from the starting ratings.
+    for member_id in (ALICE, BOB):
+        assert await member_conf(member_id).season() == 1
+        assert await member_conf(member_id).games() == 1
+    assert await member_conf(ALICE).rating() == 16
+    assert await member_conf(ALICE).wins() == 1
+    assert await member_conf(ALICE).losses() == 0
+    assert await member_conf(BOB).rating() == 0
+    assert await member_conf(BOB).losses() == 1
+    # The closing season keeps what the records held before the boundary.
+    final = (await state())["season_final"]
+    assert final[str(ALICE)]["rating"] == 200
+    assert final[str(ALICE)]["games"] == 2
+    assert final[str(BOB)]["rating"] == 150
+    # The popup sent right after the match already reads the next season.
+    winner_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    status = winner_view.embed.fields[0].value
+    assert f"<@{ALICE}>  排名 #1 · 剩余 1008 credits · 积分 16（青铜）" in status
+    assert f"<@{BOB}>  排名 #2 · 剩余 990 credits · 积分 0（青铜）" in status
+
+    patch_guild_lookup()
+    try:
+        await cog._season_tick()
+    finally:
+        unpatch_guild_lookup()
+    data = await state()
+    assert data["season"] == 1
+    assert data["season_final"] == {}
+    # Rank 1 was paid on the snapshot (200), not on the 16 the match wrote.
+    assert await balance(ALICE) == 1000 - 10 + 18 + 25
+    assert await balance(BOB) == 1000 - 10 + 18
+    # The new season keeps the cross-midnight result.
+    text = await cog._record_text(guild, members[ALICE])
+    assert "本赛季积分 16 分（青铜），1 局 1 胜 0 负。" in text
+    rows = rpsarena._standings(await cog.config.all_members(guild), 1)
+    assert [(row[0], row[1], row[4]) for row in rows] == [(ALICE, 16, 1), (BOB, 0, 1)]
+    board = await cog._leaderboard_text(guild, ALICE)
+    assert f"1. <@{ALICE}> — 16 分 青铜（1 局 1 胜 0 负）" in board
+    assert f"2. <@{BOB}> — 0 分 青铜（1 局 0 胜 1 负）" in board
+
+    challenge_inter = await challenge(ALICE)
+    task, accept_inter = await accept_start(BOB)
+    await play_rounds(
+        challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(task, 5)
+    # The next match of the new season continues from it instead of starting over.
+    assert await member_conf(ALICE).rating() == 31
+    assert await member_conf(ALICE).games() == 2
+    assert await member_conf(ALICE).wins() == 2
+    assert await member_conf(BOB).rating() == 0
+    assert await member_conf(BOB).games() == 2
+    assert await member_conf(BOB).losses() == 2
 
 
 async def test_settle_command_refuses_live_match():
@@ -6051,13 +6265,13 @@ async def test_slash_leaderboard_and_claim():
     assert profile_inter.outbox[-1]["via"] == "response_edit"
     assert "本赛季积分" in profile_inter.outbox[-1]["embed"].description
     assert [button.label for button in profile_view.children] == [
-        "每日领取",
-        "取消挑战",
+        "每日",
+        "取消",
         "返回",
     ]
 
     await bank.set_balance(members[ALICE], 4)
-    claim_inter, _ = await press_hub(profile_view, "每日领取", ALICE)
+    claim_inter, _ = await press_hub(profile_view, "每日", ALICE)
     assert claim_inter.outbox[0]["via"] == "response_edit"
     assert "今日救济金：已领取" in claim_inter.outbox[0]["embed"].description
     assert any(
@@ -6066,7 +6280,7 @@ async def test_slash_leaderboard_and_claim():
         if entry["via"] == "followup"
     )
     assert await balance(ALICE) == 204
-    claim_inter, _ = await press_hub(profile_view, "每日领取", ALICE)
+    claim_inter, _ = await press_hub(profile_view, "每日", ALICE)
     assert claim_inter.outbox[0]["via"] == "response_edit"
     assert "今日救济金：已领取" in claim_inter.outbox[0]["embed"].description
     assert any(
@@ -6157,6 +6371,8 @@ async def test_slash_record_command():
     await member_conf(ALICE).wins.set(8)
     await member_conf(ALICE).losses.set(3)
     await member_conf(ALICE).season.set(1)
+    # The counters only display for a record written today.
+    await member_conf(ALICE).stat_day.set(rpsarena._beijing_day(time.time()))
     await member_conf(ALICE).claim_day.set(rpsarena._beijing_day(time.time()))
     _, view = await open_hub(ALICE)
     inter, _ = await press_hub(view, "个人", ALICE)
@@ -6947,12 +7163,12 @@ async def test_hub_actions_defer_once():
     inter, _ = await press_hub(view, "个人", ALICE)
     assert inter.outbox[-1]["via"] == "response_edit"
     profile = inter.outbox[-1]["view"]
-    inter, _ = await press_hub(profile, "每日领取", ALICE)
+    inter, _ = await press_hub(profile, "每日", ALICE)
     edits = [entry for entry in inter.outbox if entry["via"] == "response_edit"]
     assert len(edits) == 1 and "今日救济金：已领取" in edits[0]["embed"].description
     answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
     assert len(answers) == 1 and "领取成功" in (answers[0]["content"] or "")
-    inter, _ = await press_hub(profile, "取消挑战", ALICE)
+    inter, _ = await press_hub(profile, "取消", ALICE)
     defers = [entry for entry in inter.outbox if entry["via"] == "response_defer"]
     assert len(defers) == 1 and defers[0]["ephemeral"] is True
     answers = [entry for entry in inter.outbox if entry["via"] == "followup"]
@@ -7219,7 +7435,10 @@ async def test_revenge_popups_and_accept_starts_new_match():
 
     loser_click = FakeInteraction(members[ALICE])
     await press(loser_view, "复仇", loser_click)
-    assert loser_view.revenge.disabled is True  # the button greys out at once
+    # While the request pends the button flips into its cancel form.
+    assert loser_view.revenge.label == "取消复仇"
+    assert loser_view.revenge.disabled is False
+    assert loser_view.revenge.style == discord.ButtonStyle.danger
     dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
     assert len(cog._revenges) == 1
     offer = next(iter(cog._revenges.values()))
@@ -7255,6 +7474,7 @@ async def test_revenge_decline_notifies_loser():
 
     await reset()
     rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
     challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
     loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
     loser_click = FakeInteraction(members[ALICE])
@@ -7264,6 +7484,15 @@ async def test_revenge_decline_notifies_loser():
     await press(dialog, "拒绝", winner_click)
     assert cog._revenges == {}
     assert "对方拒绝了您的复仇申请" in loser_view.embed.description
+    # The rejection also reaches the loser as a direct ephemeral prompt: popup
+    # line plus exactly one ephemeral copy, never two.
+    assert sum("对方拒绝了您的复仇申请" in text for text in texts(loser_click)) == 1
+    assert loser_view.message.view is None
+    # The direct prompt is transient: it self-deletes after REVENGE_NOTICE_TTL.
+    prompt = loser_click.followup.sent_handles[-1]
+    assert prompt.deleted is False
+    await asyncio.sleep(0.5)
+    assert prompt.deleted is True
     assert (await state())["matches"] == {}
     assert await balance(ALICE) == 990
     assert await balance(BOB) == 1008
@@ -7283,6 +7512,187 @@ async def test_revenge_timeout_notifies_loser():
     assert cog._revenges == {}
     assert "对方未回应，复仇申请已过期" in loser_view.embed.description
     assert (await state())["matches"] == {}
+
+
+async def test_revenge_cancel_notifies_winner():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    assert loser_view.revenge.label == "取消复仇"
+    assert len(cog._revenges) == 1
+    # The loser takes the request back; the winner's dialog greys out with a note.
+    await press(loser_view, "取消复仇", loser_click)
+    assert cog._revenges == {}
+    assert dialog.is_finished() is True
+    assert all(child.disabled for child in dialog.children)
+    assert "败方已取消复仇申请" in dialog.message.embed.description
+    assert "已取消复仇申请" in loser_view.embed.description
+    assert loser_view.message.view is None
+    # The winner's answered dialog (notice included) is transient now.
+    await asyncio.sleep(0.5)
+    assert dialog.message.deleted is True
+    # Nothing started and no money moved.
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 990
+    assert await balance(BOB) == 1008
+
+
+async def test_revenge_cancel_reaches_winner_without_dialog():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    # The winner's dialog message is gone; the cancellation becomes a fresh
+    # transient followup on the winner's original interaction.
+    dialog.message = None
+    await press(loser_view, "取消复仇", loser_click)
+    assert cog._revenges == {}
+    assert any("败方已取消复仇申请" in text for text in texts(accept_inter))
+    notice = accept_inter.followup.sent_handles[-1]
+    await asyncio.sleep(0.5)
+    assert notice.deleted is True
+
+
+async def test_revenge_double_press_sends_one_offer():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    # Two clicks race the edit; the guard reuses the live offer, so exactly one
+    # request goes out and the button still ends up in its cancel form.
+    click_a = FakeInteraction(members[ALICE])
+    click_b = FakeInteraction(members[ALICE])
+    await asyncio.gather(
+        press(loser_view, "复仇", click_a),
+        press(loser_view, "复仇", click_b),
+    )
+    assert len(cog._revenges) == 1
+    assert loser_view.offer_id == next(iter(cog._revenges.values()))["id"]
+    assert loser_view.revenge.label == "取消复仇"
+    assert loser_view.revenge.disabled is False
+    dialogs = [
+        entry["view"]
+        for entry in accept_inter.outbox
+        if isinstance(entry.get("view"), rpsarena.RevengeResponseView)
+    ]
+    assert len(dialogs) == 1
+    # Cleanup: cancel so later tests start clean.
+    await press(loser_view, "取消复仇", click_a)
+    assert cog._revenges == {}
+
+
+async def test_revenge_expire_backs_off_after_accept_claims():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    key, offer = next(iter(cog._revenges.items()))
+    winner_click = FakeInteraction(members[BOB])
+    accept_task = asyncio.create_task(press(dialog, "接受", winner_click))
+    # The accept path claims the offer synchronously (status flips before its
+    # first await), so a late expiry run must see the claim and stay a no-op.
+    # This pins the expiry guard, not the await-free claim itself: the claim's
+    # sync flip is a comment contract at _revenge_responded, and an inserted
+    # await there would not be caught here.
+    while offer.get("status") != "accepted":
+        await asyncio.sleep(0.005)
+    rpsarena.REVENGE_TIMEOUT = 0.2
+    await cog._revenge_expire(guild, key)
+    await wait_throw_view(loser_click, ALICE)
+    await wait_throw_view(winner_click, BOB)
+    assert cog._revenges == {}
+    assert len(await match_records()) == 1
+    await play_rounds(
+        loser_click, winner_click, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
+    )
+    await asyncio.wait_for(accept_task, 5)
+    await wait_matches_empty()
+    assert await balance(ALICE) == 998
+    assert await balance(BOB) == 998
+
+
+async def test_revenge_decline_reaches_loser_without_popup():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    # The result popup is gone (TTL-deleted) before the winner answers.
+    loser_view.message = None
+    winner_click = FakeInteraction(members[BOB])
+    await press(dialog, "拒绝", winner_click)
+    assert cog._revenges == {}
+    # The rejection still reaches the loser through a fresh followup — and the
+    # note's own fallback is skipped, so exactly one ephemeral copy arrives.
+    assert sum("对方拒绝了您的复仇申请" in text for text in texts(loser_click)) == 1
+    assert (await state())["matches"] == {}
+    assert await balance(ALICE) == 990
+    assert await balance(BOB) == 1008
+
+
+async def test_revenge_decline_stale_popup_single_notice():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    rpsarena.REVENGE_NOTICE_TTL = 0.2
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+
+    class StalePopup:
+        async def edit(self, **kw):
+            raise RuntimeError("message gone")
+
+    # The popup handle looks alive but every edit fails (message already gone):
+    # the loser must still get exactly one rejection prompt, and a transient one.
+    loser_view.message = StalePopup()
+    winner_click = FakeInteraction(members[BOB])
+    await press(dialog, "拒绝", winner_click)
+    assert cog._revenges == {}
+    assert sum("对方拒绝了您的复仇申请" in text for text in texts(loser_click)) == 1
+    prompt = loser_click.followup.sent_handles[-1]
+    await asyncio.sleep(0.5)
+    assert prompt.deleted is True
+
+
+async def test_result_view_timeout_greys():
+    import rpsarena
+
+    await reset()
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    assert loser_view.revenge.disabled is False
+    cog._discard_view(loser_view)
+    await loser_view.on_timeout()
+    assert all(child.disabled for child in loser_view.children)
+    assert loser_view.message.view is loser_view
 
 
 async def test_revenge_button_needs_loser_balance():
@@ -7389,6 +7799,41 @@ async def test_match_and_pending_caps_refuse():
     assert any("挑战已达上限" in text for text in texts(inter))
 
 
+async def test_revenge_accept_refuses_at_match_cap():
+    import rpsarena
+
+    await reset()
+    rpsarena.REVENGE_TIMEOUT = 5.0
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    # Stuff the ladder to the cap with matches that do not involve the parties.
+    stuffed = {}
+    for index in range(rpsarena.MAX_CONCURRENT_MATCHES):
+        token = f"cap{index}"
+        stuffed[token] = {
+            "p1": 100000 + 2 * index,
+            "p2": 100001 + 2 * index,
+            "stake": 5,
+            "token": token,
+            "before": [0, 0],
+            "charged": [False, False],
+            "taking": [False, False],
+        }
+    await cog.config.guild(guild).matches.set(stuffed)
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    dialog = await wait_for_view(accept_inter, rpsarena.RevengeResponseView)
+    winner_click = FakeInteraction(members[BOB])
+    await press(dialog, "接受", winner_click)
+    assert any("对局数已达上限" in text for text in texts(winner_click))
+    # The offer is torn down and nothing started: no money moved.
+    assert cog._revenges == {}
+    assert "复仇申请失效" in loser_view.embed.description
+    assert len(await match_records()) == rpsarena.MAX_CONCURRENT_MATCHES
+    assert await balance(ALICE) == 990
+    assert await balance(BOB) == 1008
+
+
 async def test_ttl_deletes_cards_and_ephemerals_but_not_panel():
     import rpsarena
 
@@ -7406,6 +7851,8 @@ async def test_ttl_deletes_cards_and_ephemerals_but_not_panel():
         challenge_inter, accept_inter, ALICE, BOB, [("剪刀", "石头"), ("剪刀", "石头")]
     )
     await asyncio.wait_for(task, 5)
+    loser_popup = (await wait_for_view(challenge_inter, rpsarena.ResultView)).message
+    winner_popup = (await wait_for_view(accept_inter, rpsarena.ResultView)).message
     result_message = next(
         msg
         for msg in channel.messages.values()
@@ -7416,9 +7863,13 @@ async def test_ttl_deletes_cards_and_ephemerals_but_not_panel():
     assert message.deleted is True
     assert result_message.deleted is True
     assert panel_message.deleted is False
-    # The ephemeral prompts and the result popups are gone too.
+    # The ephemeral prompts still follow the guild policy…
     assert any(handle.deleted for handle in accept_inter.followup.sent_handles)
     assert any(handle.deleted for handle in challenge_inter.followup.sent_handles)
+    # …but the result popups are floored at REVENGE_POPUP_TTL: a one-second
+    # policy must not sweep a popup that may still carry a pending offer.
+    assert loser_popup.deleted is False
+    assert winner_popup.deleted is False
 
 
 async def test_ttl_zero_keeps_everything():
@@ -7494,7 +7945,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     # Non-challenger cannot cancel via the public invitation button.
     bob_cancel = FakeInteraction(members[BOB])
     bob_cancel.message = invite
-    await press(view, "取消挑战", bob_cancel)
+    await press(view, "取消", bob_cancel)
     assert any("只有发起者可以取消这条挑战" in t for t in texts(bob_cancel))
     assert token in (await state())["pending"]
     assert invite.edits == 0
@@ -7502,7 +7953,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     # Challenger cancels via the public invitation button.
     alice_cancel = FakeInteraction(members[ALICE])
     alice_cancel.message = invite
-    await press(view, "取消挑战", alice_cancel)
+    await press(view, "取消", alice_cancel)
     assert any("已取消你的挑战" in t for t in texts(alice_cancel))
     assert (await state())["pending"] == {}
     assert invite.embed.title == "挑战已取消"
@@ -7512,7 +7963,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     # Clicking accept on the cancelled invitation is refused.
     bob_late = FakeInteraction(members[BOB])
     bob_late.message = invite
-    await press(view, "接受挑战", bob_late)
+    await press(view, "接受", bob_late)
     assert any("挑战已失效" in t for t in texts(bob_late))
 
     # One-click accept starts and settles a match cleanly.
@@ -7522,7 +7973,7 @@ async def test_public_invite_lifecycle_accept_and_cancel():
     invite = channel.messages[record["message_id"]]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = invite
-    task = asyncio.create_task(press(invite.view, "接受挑战", accept_inter))
+    task = asyncio.create_task(press(invite.view, "接受", accept_inter))
     await play_rounds(
         challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
     )
@@ -7624,7 +8075,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     inv = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
     self_inter = FakeInteraction(members[ALICE])
     self_inter.message = inv
-    await press(inv.view, "接受挑战", self_inter)
+    await press(inv.view, "接受", self_inter)
     assert any("不能应战自己的挑战" in t for t in texts(self_inter))
     assert len((await state())["pending"]) == 1
 
@@ -7633,8 +8084,8 @@ async def test_invite_accept_money_refund_and_concurrency():
     bob_inter.message = inv
     carol_inter = FakeInteraction(members[CAROL])
     carol_inter.message = inv
-    t_bob = asyncio.create_task(press(inv.view, "接受挑战", bob_inter))
-    t_carol = asyncio.create_task(press(inv.view, "接受挑战", carol_inter))
+    t_bob = asyncio.create_task(press(inv.view, "接受", bob_inter))
+    t_carol = asyncio.create_task(press(inv.view, "接受", carol_inter))
     await asyncio.sleep(0.05)
     records = await match_records()
     assert len(records) == 1
@@ -7664,7 +8115,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     carol_panel_inter.message = None
     bob_btn_inter = FakeInteraction(members[BOB])
     bob_btn_inter.message = inv
-    t1 = asyncio.create_task(press(inv.view, "接受挑战", bob_btn_inter))
+    t1 = asyncio.create_task(press(inv.view, "接受", bob_btn_inter))
     t2 = asyncio.create_task(select.callback(carol_panel_inter))
     await asyncio.sleep(0.05)
     assert len(await match_records()) == 1
@@ -7694,7 +8145,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     fail_inter = FakeInteraction(members[BOB])
     fail_inter.message = alice_inv
     try:
-        await press(alice_inv.view, "接受挑战", fail_inter)
+        await press(alice_inv.view, "接受", fail_inter)
     finally:
         bank.withdraw_credits = real_withdraw
     assert any("扣款失败，押注已退还" in t for t in texts(fail_inter))
@@ -7711,7 +8162,7 @@ async def test_invite_accept_money_refund_and_concurrency():
     inv = channel.messages[next(iter((await state())["pending"].values()))["message_id"]]
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = inv
-    t = asyncio.create_task(press(inv.view, "接受挑战", accept_inter))
+    t = asyncio.create_task(press(inv.view, "接受", accept_inter))
     await play_rounds(
         challenge_inter,
         accept_inter,
@@ -7743,7 +8194,7 @@ async def test_accept_invite_edit_failure_does_not_strand_match():
     bob_inv.edit = boom_edit
     accept_inter = FakeInteraction(members[BOB])
     accept_inter.message = alice_inv
-    task = asyncio.create_task(press(alice_inv.view, "接受挑战", accept_inter))
+    task = asyncio.create_task(press(alice_inv.view, "接受", accept_inter))
     await play_rounds(
         challenge_inter, accept_inter, ALICE, BOB, [("石头", "剪刀"), ("石头", "剪刀")]
     )
@@ -7762,7 +8213,7 @@ async def test_accept_invite_edit_failure_does_not_strand_match():
     inv.edit = boom_edit
     bob_inter = FakeInteraction(members[BOB])
     bob_inter.message = inv
-    await press(inv.view, "接受挑战", bob_inter)
+    await press(inv.view, "接受", bob_inter)
     assert any("挑战已失效" in t for t in texts(bob_inter))
     assert (await state())["pending"] == {}
     assert not cog._lock(guild).locked()
@@ -8155,11 +8606,14 @@ async def test_retired_revenge_dialog_is_greyed_out():
     await reset()
     rpsarena.REVENGE_TIMEOUT = 5.0
     # Season-style cleanup retires the offer before anyone presses a button.
-    _, dialog, _, _, _, _ = await open_revenge_offer()
+    loser_view, dialog, _, _, _, _ = await open_revenge_offer()
     assert dialog.is_finished() is False
     assert dialog.message is not None
     assert dialog.message.edits == 0
     assert all(child.disabled is False for child in dialog.children)
+    assert loser_view.is_finished() is False
+    assert all(child.disabled is False for child in loser_view.children)
+    grey_edits_before = loser_view.message.edits
     await cog._forget_revenges(guild.id)
     assert cog._revenges == {}
     # Retirement must disable the buttons and edit the message before stopping.
@@ -8169,6 +8623,12 @@ async def test_retired_revenge_dialog_is_greyed_out():
     assert all(child.disabled for child in dialog.children)
     assert dialog.message.edits == 1
     assert dialog.message.view is dialog
+    # The loser's popup (with the 取消复仇 button) is greyed the same way; the
+    # flip already edited it, so count relative to the pre-retirement state.
+    assert loser_view.is_finished() is True
+    assert all(child.disabled for child in loser_view.children)
+    assert loser_view.message.edits == grey_edits_before + 1
+    assert loser_view.message.view is loser_view
 
 
 async def test_stale_dialog_cannot_touch_new_offer():
@@ -8422,8 +8882,46 @@ async def test_ttl_floor_and_clamp():
     # Reads clamp a hand-edited config value into the playable range.
     await cog.config.guild(guild).message_ttl.set(10)
     assert await cog._guild_ttl(guild) == 60
+    import rpsarena
+
+    await cog.config.guild(guild).message_ttl.set(rpsarena.MAX_TTL + 5000)
+    assert await cog._guild_ttl(guild) == rpsarena.MAX_TTL
     await cog.config.guild(guild).message_ttl.set(0)
     assert await cog._guild_ttl(guild) == 0
+
+
+async def test_result_popup_survives_both_revenge_windows():
+    import rpsarena
+
+    await reset()
+    # The popup must outlive two back-to-back windows: the loser can start a
+    # revenge as late as REVENGE_TIMEOUT after the popup was sent, and that
+    # offer lives another REVENGE_TIMEOUT. A clearing policy shorter than both
+    # must never sweep the cancel button mid-offer; 0 still means never delete.
+    rpsarena.MIN_TTL = 0
+    rpsarena.REVENGE_TIMEOUT = 2.0
+    rpsarena.REVENGE_POPUP_TTL = int(rpsarena.REVENGE_TIMEOUT) * 2 + 1
+    assert cog._popup_ttl(0) == 0
+    assert cog._popup_ttl(600) == 600
+    assert cog._popup_ttl(4) == rpsarena.REVENGE_POPUP_TTL
+    # A one-second clearing policy is the trap: without the floor it would
+    # delete the popup before the offer could even expire.
+    await cog.config.guild(guild).message_ttl.set(1)
+    challenge_inter, accept_inter = await settle_simple_match(winner="accepter")
+    loser_view = await wait_for_view(challenge_inter, rpsarena.ResultView)
+    popup = loser_view.message
+    await asyncio.sleep(1.3)
+    assert popup.deleted is False  # the floor outlived the 1s guild policy
+    # Flip into the cancel form while the popup is still up.
+    loser_click = FakeInteraction(members[ALICE])
+    await press(loser_view, "复仇", loser_click)
+    assert loser_view.revenge.label == "取消复仇"
+    await asyncio.sleep(1.3)
+    assert popup.deleted is False  # offer still pending, popup must be around
+    # The offer expires unanswered; the popup follows at send + popup TTL.
+    await asyncio.sleep(3.3)
+    assert "对方未回应，复仇申请已过期" in loser_view.embed.description
+    assert popup.deleted is True
 
 
 async def test_invite_survives_pending_then_ttl():
@@ -8483,6 +8981,7 @@ TESTS = (
     test_replay_immediately_and_loser_can_play,
     test_leaderboard_order_and_own_line,
     test_panel_shows_vacant_then_leader,
+    test_day_rollover_cuts_display_and_next_match,
     test_both_timeout_refunds,
     test_insufficient_balance_refused,
     test_self_accept_refused,
@@ -8517,6 +9016,7 @@ TESTS = (
     test_challenge_and_accept_guards_during_match,
     test_challenge_twice_refused,
     test_throw_view_rejects_non_player,
+    test_picked_prompt_drops_button_row,
     test_open_creates_panel_and_refuses_while_unsettled,
     test_cog_load_sets_season_end_for_old_panel,
     test_ready_refresh_switches_panel_to_three_buttons,
@@ -8531,6 +9031,8 @@ TESTS = (
     test_season_code_is_dmed_to_the_right_player,
     test_season_failed_dm_posts_notice_without_code,
     test_match_in_progress_delays_settlement,
+    test_cross_midnight_match_payout_failure_still_closes,
+    test_cross_midnight_result_belongs_to_the_new_season,
     test_settle_command_refuses_live_match,
     test_code_command_appends_duplicates_and_clears,
     test_second_match_failed_withdrawal_refunds_only_challenger,
@@ -8675,9 +9177,17 @@ TESTS = (
     test_revenge_popups_and_accept_starts_new_match,
     test_revenge_decline_notifies_loser,
     test_revenge_timeout_notifies_loser,
+    test_revenge_cancel_notifies_winner,
+    test_revenge_cancel_reaches_winner_without_dialog,
+    test_revenge_double_press_sends_one_offer,
+    test_revenge_expire_backs_off_after_accept_claims,
+    test_revenge_decline_reaches_loser_without_popup,
+    test_revenge_decline_stale_popup_single_notice,
+    test_result_view_timeout_greys,
     test_revenge_button_needs_loser_balance,
     test_revenge_offer_freezes_normal_play_until_resolved,
     test_match_and_pending_caps_refuse,
+    test_revenge_accept_refuses_at_match_cap,
     test_ttl_deletes_cards_and_ephemerals_but_not_panel,
     test_ttl_zero_keeps_everything,
     test_ttl_command_sets_and_reports,
@@ -8700,6 +9210,7 @@ TESTS = (
     test_double_accept_is_refused,
     test_zombie_offer_cleared_when_storage_fails,
     test_ttl_floor_and_clamp,
+    test_result_popup_survives_both_revenge_windows,
     test_invite_survives_pending_then_ttl,
     test_popup_buttons_grey_after_reload,
 )
