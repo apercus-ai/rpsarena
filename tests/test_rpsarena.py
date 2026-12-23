@@ -489,6 +489,9 @@ async def reset(*, balances=None, **overrides):
     for task in list(cog._ttl_tasks.values()):
         task.cancel()
     cog._ttl_tasks.clear()
+    for task in list(cog._ttl_ephemeral_tasks.values()):
+        task.cancel()
+    cog._ttl_ephemeral_tasks.clear()
     cog._ttl_followups.clear()
     cog._unloaded = False
     await asyncio.sleep(0)
@@ -778,11 +781,15 @@ async def test_load_and_admin_checks():
     assert "rpsarena" in bot.extensions
     assert bot.get_cog("RPSArena") is cog
     member_cmd = bot.get_command("黑暗决斗")
+    balance_cmd = bot.get_command("桃桃币")
     admin_group = bot.get_command("rpsarena")
     assert isinstance(admin_group, commands.HybridGroup)
     assert member_cmd is not None and admin_group is not None
     assert member_cmd.name == "黑暗决斗"
     assert member_cmd.app_command.guild_only is True
+    assert balance_cmd is not None
+    assert balance_cmd.name == "桃桃币"
+    assert balance_cmd.app_command.guild_only is True
     assert bot.get_command("猜拳天梯") is None
     assert bot.get_command("断桥") is None
     admin_cmds = [
@@ -6179,12 +6186,16 @@ def pipeline_ctx(member, command, text):
 
 async def test_command_registration_and_options():
     member_cmd = bot.get_command("黑暗决斗")
+    balance_cmd = bot.get_command("桃桃币")
     admin_group = bot.get_command("rpsarena")
     assert isinstance(admin_group, commands.HybridGroup)
     assert member_cmd is not None
+    assert balance_cmd is not None
     assert member_cmd.name == "黑暗决斗"
+    assert balance_cmd.name == "桃桃币"
     assert admin_group.name == "猜拳天梯管理"
     assert member_cmd.app_command.guild_only is True
+    assert balance_cmd.app_command.guild_only is True
     assert admin_group.app_command.guild_only is True
     assert admin_group.app_command.default_permissions.manage_guild is True
     assert bot.get_command("猜拳天梯") is None
@@ -6195,9 +6206,10 @@ async def test_command_registration_and_options():
         assert cmd.app_command.name == name
         assert cmd.app_command.description.endswith("（管理员）。")
         assert cmd.requires.privilege_level is commands.PrivilegeLevel.ADMIN
-    for cmd in [member_cmd, admin_group] + list(admin_group.commands):
+    for cmd in [member_cmd, balance_cmd, admin_group] + list(admin_group.commands):
         assert not any("A" <= char <= "Z" for char in cmd.name), cmd.name
     assert member_cmd.app_command.description != "…"
+    assert balance_cmd.app_command.description != "…"
     code_cmd = admin_group.get_command("兑换码")
     params = {param.name: param for param in code_cmd.app_command.parameters}
     assert params["rank"].display_name == "名次"
@@ -6430,10 +6442,61 @@ async def test_prefix_member_commands_only_hint():
     assert [message.content for message in ctx.sent] == [
         "请使用斜杠命令 /黑暗决斗。"
     ]
+    ctx = prefix_ctx(ALICE)
+    await bot.get_command("桃桃币").callback(cog, ctx)
+    assert [message.content for message in ctx.sent] == [
+        "请使用斜杠命令 /桃桃币。"
+    ]
     data = await state()
     assert data["pending"] == {}
     assert data["matches"] == {}
     assert await balance(ALICE) == 1000
+
+
+async def test_balance_command_shows_own_currency():
+    await reset(balances={ALICE: 1234, BOB: 99})
+    await bank.set_currency_name("桃桃币", guild)
+    cmd = bot.get_command("桃桃币")
+    calls = []
+    original_ttl = cog._ttl_ephemeral
+
+    async def capture(interaction, handle=None, *, ttl=None):
+        calls.append((handle, ttl))
+        await original_ttl(interaction, handle, ttl=ttl)
+
+    cog._ttl_ephemeral = capture
+    try:
+        ctx, inter = slash_ctx(ALICE)
+        await cmd.callback(cog, ctx)
+        assert calls == [(None, None)]
+    finally:
+        cog._ttl_ephemeral = original_ttl
+    entry = inter.outbox[-1]
+    assert entry["via"] == "response"
+    assert entry["content"] == "你现在有 1234 桃桃币。"
+    assert entry["ephemeral"] is True
+
+    real_balance = bank.get_balance
+
+    async def fail_balance(member):
+        raise RuntimeError("bank down")
+
+    bank.get_balance = fail_balance
+    try:
+        ctx, inter = slash_ctx(ALICE)
+        await cmd.callback(cog, ctx)
+    finally:
+        bank.get_balance = real_balance
+    assert inter.outbox[-1]["content"] == "暂时无法读取余额，请稍后再试。"
+    assert inter.outbox[-1]["ephemeral"] is True
+
+    await reset(balances={ALICE: 1234}, message_ttl=0)
+    await bank.set_currency_name("桃桃币", guild)
+    ctx, inter = slash_ctx(ALICE)
+    await cmd.callback(cog, ctx)
+    assert inter.outbox[-1]["content"] == "你现在有 1234 桃桃币。"
+    assert inter.outbox[-1]["ephemeral"] is True
+    assert cog._ttl_followups == set()
 
 
 async def test_admin_gate_and_pipeline():
@@ -9084,6 +9147,7 @@ TESTS = (
     test_slash_record_command,
     test_admin_commands_slash_and_prefix,
     test_prefix_member_commands_only_hint,
+    test_balance_command_shows_own_currency,
     test_admin_gate_and_pipeline,
     test_stale_stake_modal_after_reopen,
     test_closed_ladder_refuses_member_commands,
