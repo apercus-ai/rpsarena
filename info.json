@@ -3,9 +3,9 @@
         "Apercus"
     ],
     "name": "rpsarena",
-    "install_msg": "感谢安装猜拳与断桥！加载后用 `[p]猜拳天梯管理 开启` 在目标频道发布面板，用 `[p]bankset creditsname` 设置货币名称。完整说明见 https://github.com/apercus-ai/rpsarena",
-    "short": "猜拳与断桥",
-    "description": "Red-DiscordBot 的猜拳天梯与多人断桥插件：猜拳押注走 bank，三局两胜，可多局同时进行；断桥 3 到 8 人一桌，每人 20 桃贝门票，私密选桥、同桥坍塌；公屏在揭晓前不公开出拳和选桥；每天北京时间 00:00 按排名结算奖池。",
+    "install_msg": "感谢安装猜拳、断桥与二桃杀三士！加载后用 `[p]猜拳天梯管理 开启` 在目标频道发布面板，用 `[p]bankset creditsname` 设置货币名称。完整说明见 https://github.com/apercus-ai/rpsarena",
+    "short": "猜拳、断桥与二桃杀三士",
+    "description": "Red-DiscordBot 的猜拳天梯、多人断桥与二桃杀三士插件：猜拳押注走 bank，三局两胜，可多局同时进行；断桥 3 到 8 人一桌，每人 20 桃贝门票，私密选桥、同桥坍塌；二桃杀三士 2 人一桌，9 颗编号桃子，每人押 50 桃贝、赢家拿 90、10 进奖池，带连胜连败彩头与排行榜，私密下毒、轮流吃桃，按 1 对 1 Elo 计入天梯积分；成员可用 /桃桃币 查看自己的余额；公屏在揭晓前不公开出拳、选桥和毒药；每天北京时间 00:00 按排名结算奖池。",
     "hidden": false,
     "install_type": "repo",
     "requirements": [],

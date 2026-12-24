@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import test_rpsarena as h
 import minority
-from minority.economy import Pending, TablePayments, split_prize
+from minority.economy import Pending, Rejected, TablePayments, split_prize
 from minority.game import Game
 
 A, B, C = h.ALICE, h.BOB, h.CAROL
@@ -529,6 +529,84 @@ async def test_delete_during_open_does_not_recharge_user():
             if not run.done():
                 run.cancel()
             await asyncio.gather(run, return_exceptions=True)
+
+
+async def test_minority_and_witch_mutual_exclusion():
+    # Active Witch table blocks Minority enter.
+    inter = h.FakeInteraction(h.members[A])
+    inter.message = h.panel_message
+    await h.cog._witch_open(inter, command=True)
+    assert h.cog._witch_tables
+    try:
+        await wallet().enter(A, host=True)
+    except Rejected:
+        pass
+    else:
+        raise AssertionError("witch seat should block minority enter")
+    await h.cog._close(h.FakeCtx(h.guild, h.channel, h.members[A]))
+
+    # Active Minority seat blocks Witch open and join.
+    await h.reset(minority_tables={})
+    await wallet().enter(A, host=True)
+    w_open = h.FakeInteraction(h.members[A])
+    w_open.message = h.panel_message
+    assert not await h.cog._witch_open(w_open, command=True)
+    assert any("已有对局" in t for t in h.texts(w_open))
+
+    # Another player opens Witch, then Minority seat A tries to join Witch.
+    w_host = h.FakeInteraction(h.members[B])
+    w_host.message = h.panel_message
+    assert await h.cog._witch_open(w_host, command=True)
+    w_join = h.FakeInteraction(h.members[A])
+    w_join.message = h.panel_message
+    await h.cog._witch_join(w_join)
+    assert any("已有对局" in t for t in h.texts(w_join))
+    await wallet().finish()
+    await h.cog._close(h.FakeCtx(h.guild, h.channel, h.members[B]))
+
+
+async def test_global_bank_serializes_witch_and_minority():
+    await h.bank.set_global(True)
+    g2 = h.FakeGuild(h.GUILD2_ID)
+    c2 = g2.add_channel(h.FakeChannel(h.CHANNEL2_ID, g2))
+    p2 = h.FakeMessage(h.MESSAGE2_ID)
+    c2.messages[h.MESSAGE2_ID] = p2
+    g2.add_member(h.members[A])
+    await h.cog.config.guild(g2).channel_id.set(h.CHANNEL2_ID)
+    await h.cog.config.guild(g2).message_id.set(h.MESSAGE2_ID)
+    await h.bank.set_balance(h.members[A], 60)
+    real_withdraw = h.bank.withdraw_credits
+    entered = asyncio.Event()
+
+    async def slow_withdraw(member, amount):
+        bal = await h.bank.get_balance(member)
+        if not entered.is_set():
+            entered.set()
+            await asyncio.sleep(0.05)
+        await h.bank.set_balance(member, bal - amount)
+
+    h.bank.withdraw_credits = slow_withdraw
+    w_inter = h.FakeInteraction(h.members[A])
+    w_inter.message = h.panel_message
+    other_wallet = TablePayments(h.cog, g2, h.CHANNEL2_ID)
+    try:
+        res_w, res_m = await asyncio.gather(
+            h.cog._witch_open(w_inter, command=True),
+            other_wallet.enter(A, host=True),
+            return_exceptions=True,
+        )
+        witch_ok = res_w is True
+        minority_ok = not isinstance(res_m, BaseException)
+        assert witch_ok != minority_ok, (res_w, res_m)
+        expected = 10 if witch_ok else 40
+        assert await h.balance(A) == expected
+    finally:
+        h.bank.withdraw_credits = real_withdraw
+        await h.bank.set_global(False)
+    if witch_ok:
+        await h.cog._close(h.FakeCtx(h.guild, h.channel, h.members[A]))
+    else:
+        await other_wallet.finish()
 
 
 async def main():
