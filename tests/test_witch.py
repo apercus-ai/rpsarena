@@ -1829,6 +1829,7 @@ async def test_witch_payout_retry_after_bank_failure():
     alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
     assert await bob_cfg.rating() == 16
     assert await bob_cfg.games() == 1
+    await base.confirm_transfer(BOB, False)
     async with cog._lock(guild):
         assert await cog._witch_retry_pending_results_locked(guild)
     assert await base.balance(BOB) == 1040
@@ -1925,6 +1926,7 @@ async def test_witch_season_tick_recovers_finished_record():
     cog._witch_retry_tasks.clear()
     assert (await base.state())["witch_table"]["state"] == "finished"
     assert await base.balance(BOB) == 950
+    await base.confirm_transfer(BOB, False)
     base.patch_guild_lookup()
     try:
         await cog._season_tick()
@@ -1968,6 +1970,7 @@ async def test_witch_settle_season_recovers_finished_record():
     for task in list(cog._witch_retry_tasks):
         task.cancel()
     cog._witch_retry_tasks.clear()
+    await base.confirm_transfer(BOB, False)
     await cog.config.guild(guild).season_end.set(int(time.time()) - 1)
     assert await cog._settle_season(guild, force=True) is True
     data = await base.state()
@@ -2155,6 +2158,11 @@ async def test_witch_charge_failure_after_money_moved_refunds():
     finally:
         base.bank.withdraw_credits = real_withdraw
     assert any("扣款失败" in text for text in base.texts(inter))
+    assert (await base.state())["witch_table"]["taking"] == [True]
+    assert await base.balance(ALICE) == 950
+    await base.confirm_transfer(ALICE, True)
+    async with cog._lock(guild):
+        assert await cog._witch_retry_orphan_locked(guild, await base.state())
     assert await base.balance(ALICE) == 1000
     assert cog._witch_tables == {}
     assert (await base.state())["witch_table"] == {}
@@ -2176,12 +2184,22 @@ async def test_witch_refund_retries_after_external_balance_change():
     base.bank.deposit_credits = fail_once
     try:
         ctx = base.FakeCtx(guild, channel, members[ALICE])
-        await cog._close(ctx)
+        try:
+            await cog._close(ctx)
+        except base.commands.UserFeedbackCheckFailure:
+            pass
+        else:
+            raise AssertionError("close should refuse while refund is unconfirmed")
     finally:
         base.bank.deposit_credits = real_deposit
     assert failed["done"] is True
+    assert (await base.state())["witch_table"]["refunding"] == [True]
+    await base.confirm_transfer(ALICE, False)
+    async with cog._lock(guild):
+        assert await cog._witch_retry_orphan_locked(guild, await base.state())
     assert await base.balance(ALICE) == 1010
     assert (await base.state())["witch_table"] == {}
+    await cog._close(base.FakeCtx(guild, channel, members[ALICE]))
 
 
 async def test_witch_bonus_uses_fresh_balance_after_card_edit():
@@ -2230,6 +2248,7 @@ async def test_witch_bonus_not_withdrawn_twice_when_prize_retry():
         base.bank.deposit_credits = real_deposit
     assert table["token"] in cog._witch_pending_results
     assert await base.balance(ALICE) == 910
+    await base.confirm_transfer(BOB, False)
     async with cog._lock(guild):
         assert await cog._witch_retry_pending_results_locked(guild)
     assert await base.balance(ALICE) == 910
@@ -2324,6 +2343,12 @@ async def test_witch_recovery_does_not_return_already_paid_prize_to_pool():
         base.patch_guild_lookup()
         try:
             await fresh.cog_load()
+            assert (await base.state())["witch_table"]["verdict"]["paying"] is True
+            assert await base.balance(BOB) == 940
+            assert (await base.state())["pool"] == 10
+            await base.confirm_transfer(BOB, True)
+            async with fresh._lock(guild):
+                assert await fresh._witch_retry_orphan_locked(guild, await base.state())
         finally:
             base.unpatch_guild_lookup()
             fresh.cog_unload()
@@ -2363,6 +2388,12 @@ async def test_witch_recovery_keeps_bonus_when_loser_balance_changes():
     base.patch_guild_lookup()
     try:
         await fresh.cog_load()
+        assert (await base.state())["witch_table"]["verdict"]["bonus_taking"] is True
+        assert await base.balance(ALICE) == 930
+        assert await base.balance(BOB) == 850
+        await base.confirm_transfer(ALICE, True)
+        async with fresh._lock(guild):
+            assert await fresh._witch_retry_orphan_locked(guild, await base.state())
     finally:
         base.unpatch_guild_lookup()
         fresh.cog_unload()
@@ -2373,7 +2404,6 @@ async def test_witch_recovery_keeps_bonus_when_loser_balance_changes():
     description = card.embed.description or ""
     assert "只付了 0/30" not in description
     assert "30 credits" in description
-    assert "待管理员核对" in description
 
 
 async def test_witch_recovery_cap_preserves_collected_bonus():
@@ -2469,6 +2499,7 @@ async def test_witch_refund_retry_clears_pending_notice():
         base.bank.deposit_credits = real_deposit
     assert refunded is False
     assert "暂未退回" in (card.embed.description or "")
+    await base.confirm_transfer(ALICE, False)
     stored = (await base.state())["witch_table"]
     async with cog._lock(guild):
         assert await cog._witch_retry_orphan_locked(
@@ -2564,6 +2595,207 @@ async def test_witch_leaderboard_appears_in_main_board():
     assert "你还没有二桃战绩" in content
 
 
+async def test_witch_review_transfer_command_end_to_end():
+    async def review(*args):
+        ctx = base.FakeCtx(guild, channel, members[CAROL])
+        await cog.review_transfer.callback(cog, ctx, *args)
+        return ctx.sent[-1].content
+
+    # 1. witch_taking confirmed 已执行 -> refund via _witch_tick_recover.
+    await reset()
+    real_withdraw = base.bank.withdraw_credits
+
+    async def debit_then_fail(member, amount):
+        await real_withdraw(member, amount)
+        raise RuntimeError("bank down after debit")
+
+    base.bank.withdraw_credits = debit_then_fail
+    try:
+        await open_table(ALICE)
+    finally:
+        base.bank.withdraw_credits = real_withdraw
+    listed = await review("查询")
+    assert f"<@{ALICE}> -50 · " in listed
+    token_taking = next(
+        line.split()[-1]
+        for line in listed.splitlines()
+        if line.startswith(f"<@{ALICE}> -50 · ")
+    )
+    assert "已记录" in await review("已执行", token_taking)
+    assert await base.balance(ALICE) == 1000
+    assert (await base.state())["witch_table"] == {}
+
+    # 2. witch_refunding confirmed 未执行 -> retried and refunded.
+    await reset()
+    await open_table(ALICE)
+    real_deposit = base.bank.deposit_credits
+
+    async def fail_refund(member, amount):
+        raise RuntimeError("refund down")
+
+    base.bank.deposit_credits = fail_refund
+    try:
+        await cog._witch_cancel(interaction(ALICE))
+    finally:
+        base.bank.deposit_credits = real_deposit
+    listed = await review("查询")
+    assert f"<@{ALICE}> +50 · " in listed
+    token_refund = next(
+        line.split()[-1]
+        for line in listed.splitlines()
+        if line.startswith(f"<@{ALICE}> +50 · ")
+    )
+    assert "已记录" in await review("未执行", token_refund)
+    assert await base.balance(ALICE) == 1000
+    assert (await base.state())["witch_table"] == {}
+
+    # 3. witch_bonus + witch_paying: clearing last receipt must not resurrect it,
+    #    and _witch_tick_recover must refresh the panel pool display.
+    await reset()
+    alice_cfg = cog.config.member_from_ids(guild.id, ALICE)
+    await alice_cfg.witch_win_streak.set(3)
+    _, _, _table, card = await start_game(ALICE, BOB, poison1=1, poison2=2, first=ALICE)
+
+    async def bonus_debit_then_fail(member, amount):
+        await real_withdraw(member, amount)
+        if member.id == ALICE and amount == 30:
+            raise RuntimeError("bonus ack lost")
+
+    base.bank.withdraw_credits = bonus_debit_then_fail
+    try:
+        await eat(card, ALICE, 1)
+    finally:
+        base.bank.withdraw_credits = real_withdraw
+    assert await base.balance(ALICE) == 920
+    listed = await review("查询")
+    assert f"<@{ALICE}> -30 · " in listed
+    token_bonus = next(
+        line.split()[-1]
+        for line in listed.splitlines()
+        if line.startswith(f"<@{ALICE}> -30 · ")
+    )
+    # Prime in-memory pending final["review"] with the stale witch_bonus receipt.
+    async with cog._lock(guild):
+        assert not await cog._witch_retry_pending_results_locked(guild)
+    assert "witch_bonus:None" in (await base.state())["witch_table"]["review"]
+
+    # Confirm witch_bonus while payout fails, so final is persisted back to Config.
+    async def fail_prize(member, amount):
+        if member.id == BOB:
+            raise RuntimeError("prize ack lost")
+        return await real_deposit(member, amount)
+
+    base.bank.deposit_credits = fail_prize
+    try:
+        assert "已记录" in await review("已执行", token_bonus)
+    finally:
+        base.bank.deposit_credits = real_deposit
+    stored_after_bonus = (await base.state())["witch_table"]
+    assert "witch_bonus:None" not in (stored_after_bonus.get("review") or {})
+    assert stored_after_bonus["verdict"]["paying"] is True
+
+    listed = await review("查询")
+    assert f"<@{BOB}> +120 · " in listed
+    token_prize = next(
+        line.split()[-1]
+        for line in listed.splitlines()
+        if line.startswith(f"<@{BOB}> +120 · ")
+    )
+    assert "已记录" in await review("未执行", token_prize)
+    assert await base.balance(ALICE) == 920
+    assert await base.balance(BOB) == 1070
+    assert (await base.state())["pool"] == 10
+    assert (await base.state())["witch_table"] == {}
+    assert "10 " in base.field_value("奖池")
+
+
+async def test_witch_cancelled_unconfirmed_blocks_rps_and_bridge():
+    await reset()
+    real_withdraw = base.bank.withdraw_credits
+
+    async def debit_then_fail(member, amount):
+        await real_withdraw(member, amount)
+        raise RuntimeError("charge ack lost")
+
+    base.bank.withdraw_credits = debit_then_fail
+    try:
+        await open_table(ALICE)
+    finally:
+        base.bank.withdraw_credits = real_withdraw
+    assert cog._witch_tables == {}
+    assert (await base.state())["witch_table"]["state"] == "cancelled"
+
+    challenge = interaction(ALICE)
+    await cog._on_challenge(challenge, command=True)
+    assert any("已有对局" in text for text in base.texts(challenge))
+    assert not any(entry["via"] == "response_modal" for entry in challenge.outbox)
+
+    bridge = interaction(ALICE)
+    await cog._bridge_open(bridge, 2, command=True)
+    assert any("已有对局" in text for text in base.texts(bridge))
+
+    ctx = base.FakeCtx(guild, channel, members[CAROL])
+    await cog.review_transfer.callback(cog, ctx, "查询")
+    token = next(
+        line.split()[-1]
+        for line in ctx.sent[-1].content.splitlines()
+        if line.startswith(f"<@{ALICE}> -50 · ")
+    )
+    await cog.review_transfer.callback(cog, ctx, "已执行", token)
+    assert (await base.state())["witch_table"] == {}
+
+    challenge_ok = interaction(ALICE)
+    await cog._on_challenge(challenge_ok, command=True)
+    assert any(entry["via"] == "response_modal" for entry in challenge_ok.outbox)
+
+
+async def test_witch_and_bridge_block_daily_claim():
+    # Witch seat blocks daily claim in local bank.
+    await reset(balances={ALICE: 50})
+    await open_table(ALICE)
+    assert await base.balance(ALICE) == 0
+    claim_inter = await base.claim(ALICE)
+    assert any("未结清" in text for text in base.texts(claim_inter))
+    assert await base.balance(ALICE) == 0
+    await cog._witch_cancel(interaction(ALICE))
+    assert await base.balance(ALICE) == 50
+
+    # Witch seat in guild 1 blocks daily claim in guild 2 under global bank.
+    await reset()
+    await base.bank.set_global(True)
+    try:
+        await base.bank.set_balance(members[ALICE], 50)
+        g2 = base.FakeGuild(base.GUILD2_ID)
+        c2 = g2.add_channel(base.FakeChannel(base.CHANNEL2_ID, g2))
+        p2 = base.FakeMessage(base.MESSAGE2_ID)
+        c2.messages[base.MESSAGE2_ID] = p2
+        alice2 = g2.add_member(base.FakeMember(ALICE, g2, "alice"))
+        await cog.config.guild(g2).channel_id.set(base.CHANNEL2_ID)
+        await cog.config.guild(g2).message_id.set(base.MESSAGE2_ID)
+        await open_table(ALICE)
+        assert await base.balance(ALICE) == 0
+        other_claim = base.FakeInteraction(alice2)
+        other_claim.message = p2
+        await cog._on_claim(other_claim)
+        assert any("未结清" in text for text in base.texts(other_claim))
+        assert await base.balance(ALICE) == 0
+        await cog._witch_cancel(interaction(ALICE))
+        assert await base.balance(ALICE) == 50
+    finally:
+        await base.bank.set_global(False)
+
+    # Bridge seat blocks daily claim.
+    await reset(balances={ALICE: 20})
+    open_inter = interaction(ALICE)
+    await cog._bridge_open(open_inter, 2, command=True)
+    assert await base.balance(ALICE) == 0
+    claim_inter = await base.claim(ALICE)
+    assert any("未结清" in text for text in base.texts(claim_inter))
+    assert await base.balance(ALICE) == 0
+    await cog._bridge_cancel(interaction(ALICE))
+    assert await base.balance(ALICE) == 20
+
+
 TESTS = (
     test_economy_rule_helpers,
     test_rules_collision_and_reveal,
@@ -2642,6 +2874,9 @@ TESTS = (
     test_witch_pool_commit_reads_back_after_save_error,
     test_witch_leaderboard_page_and_order,
     test_witch_leaderboard_appears_in_main_board,
+    test_witch_review_transfer_command_end_to_end,
+    test_witch_cancelled_unconfirmed_blocks_rps_and_bridge,
+    test_witch_and_bridge_block_daily_claim,
 )
 
 

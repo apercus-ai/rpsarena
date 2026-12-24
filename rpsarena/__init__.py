@@ -7,6 +7,8 @@ import logging
 import secrets
 import time
 import types
+import weakref
+from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Tuple
 
 import discord
@@ -192,7 +194,24 @@ def _bank_member(guild: discord.Guild, user_id: int):
     )
 
 
+def _minority_live(data: dict) -> bool:
+    # A pending payment cannot change the verdict or the pool contribution.
+    return any(not t.get("decided") and not t.get("cancelled")
+               for t in data.get("minority_tables", {}).values())
+
+
+def _minority_busy(data: dict, player_id: int) -> bool:
+    key = str(player_id)
+    return any(
+        key in table["due"] or key in table.get("uncertain", {})
+        or (table.get("transfer") and table["transfer"][0] == player_id)
+        for table in data.get("minority_tables", {}).values()
+    )
+
+
 def _player_busy(data: dict, player_id: int) -> bool:
+    if _minority_busy(data, player_id):
+        return True
     if any(
         player_id in (int(record.get("p1") or 0), int(record.get("p2") or 0))
         for record in (data.get("matches") or {}).values()
@@ -208,7 +227,7 @@ def _player_busy(data: dict, player_id: int) -> bool:
     # cannot overwrite a later RPS or bridge result.
     witch_table = data.get("witch_table") or {}
     return (
-        str(witch_table.get("state") or "") == "finished"
+        str(witch_table.get("state") or "") in ("finished", "cancelled")
         and any(
             int(other or 0) == player_id
             for other in (witch_table.get("players") or [])
@@ -568,6 +587,14 @@ class GameMenuView(discord.ui.View):
         if guild is None:
             await self.cog._reply(interaction, "只能在服务器中使用。")
             return
+        if select.values[0] in ("minority_open", "minority_join"):
+            await interaction.response.defer(ephemeral=True)
+            minority = self.cog.bot.get_cog("Minority")
+            if not minority or self.cog._unloaded:
+                await self.cog._reply(interaction, "少数派尚未开启，请重新打开菜单。")
+                return
+            await minority.menu(interaction, self.panel_id, select.values[0])
+            return
         async with self.cog._lock(guild):
             data = await self.cog.config.guild(guild).all()
             if int(data.get("message_id") or 0) != self.panel_id:
@@ -766,6 +793,7 @@ class RPSArena(commands.Cog):
             payouts=[],
             codes={},
             bridge_tables={},
+            minority_tables={},
             witch_table={},
             message_ttl=DEFAULT_TTL,
             season_final={},
@@ -787,6 +815,7 @@ class RPSArena(commands.Cog):
         # A global bank shares one balance per user, so the allowance is per user too.
         self.config.register_user(claim_day=0)
         # Red re-executes the module on reload, so the locks live on the bot object.
+        self._accounts = bot.__dict__.setdefault("_arena_accounts", weakref.WeakValueDictionary())
         self._locks = bot.__dict__.setdefault("_rpsarena_locks", {})
         self._views: Dict[int, ArenaView] = {}
         self._again = NextChallengeView(self)
@@ -1027,6 +1056,16 @@ class RPSArena(commands.Cog):
     def _lock(self, guild: discord.Guild) -> asyncio.Lock:
         return self._locks.setdefault(guild.id, asyncio.Lock())
 
+    @asynccontextmanager
+    async def account(self, uid: int):
+        # Always take the guild lock first. No account lock crosses a guild lookup
+        # that itself needs another guild lock, or a second account transaction.
+        if await bank.is_global():
+            async with self._accounts.setdefault(uid, asyncio.Lock()):
+                yield
+        else:
+            yield
+
     def _witch_busy(self, guild_id: int, user_id: int) -> bool:
         """A live witch table keeps both guests out of the other games."""
         for table in self._witch_tables.values():
@@ -1037,6 +1076,18 @@ class RPSArena(commands.Cog):
             ]:
                 return True
         return False
+
+    def minority_busy(self, guild, data, uid):
+        witch_table = data.get("witch_table") or {}
+        witch_stored = any(
+            int(other or 0) == uid for other in (witch_table.get("players") or [])
+        )
+        return (
+            _bridge_busy(data, uid)
+            or self._revenge_busy(guild.id, uid)
+            or self._witch_busy(guild.id, uid)
+            or witch_stored
+        )
 
     def _stop_views(self, views) -> None:
         for view in views:
@@ -1691,10 +1742,8 @@ class RPSArena(commands.Cog):
         store: str = "matches",
         only: Optional[List[int]] = None,
     ) -> bool:
-        """Refund the selected players whose stake is proven taken, clearing their flags.
-        A charged flag proves the stake was taken; only a lone taking flag relies on the
-        balance. Non-selected seats keep their flags. The caller holds the guild lock.
-        Returns False while a refund fails."""
+        """Refund proven charges. An interrupted transfer needs explicit confirmation.
+        The caller holds the guild lock; only one account is locked at a time."""
         cfg = self.config.guild(guild)
         table = getattr(cfg, store)
         token = match.get("token")
@@ -1721,7 +1770,6 @@ class RPSArena(commands.Cog):
                     taking[index] = False
         refunding = [bool(flag) for flag in (record.get("refunding") or [])][:count]
         refunding += [False] * (count - len(refunding))
-        before = record.get("before") or []
         settled = True
 
         async def save() -> None:
@@ -1738,82 +1786,30 @@ class RPSArena(commands.Cog):
 
         for index in selected:
             player_id = players[index]
-            if not player_id or not (charged[index] or taking[index]):
+            if not player_id or not (charged[index] or taking[index] or refunding[index]):
                 continue
             member = _bank_member(guild, player_id)
-            start = int(before[index]) if len(before) > index else None
-            if refunding[index]:
-                # A refund was started before the crash, so the balance has to say whether
-                # the deposit happened; charging twice or paying twice are both wrong.
-                now = await bank.get_balance(member)
-                if start is not None and now == start - stake:
-                    pass  # the stake is still out: finish the refund
-                elif start is not None and now == start:
-                    # The refund already happened; only the flags are left.
-                    charged[index] = False
-                    taking[index] = False
-                    refunding[index] = False
-                    await save()
-                    continue
-                else:
-                    log.error(
-                        "rpsarena: balance of %s in guild %s moved while the refund "
-                        "was pending; not paying",
-                        player_id,
-                        guild.id,
-                    )
-                    charged[index] = False
-                    taking[index] = False
-                    refunding[index] = False
-                    await save()
-                    continue
-            elif not charged[index]:
-                # A lone intent: only the balance can say whether the stake was taken.
-                now = await bank.get_balance(member)
-                if start is not None and now == start - stake:
-                    refunding[index] = True
-                    await save()
-                elif start is not None and now == start:
-                    taking[index] = False
-                    await save()
-                    continue
-                else:
-                    log.error(
-                        "rpsarena: intent of %s in guild %s is unresolved (stake %s, "
-                        "before %s, now %s); not refunding",
-                        player_id,
-                        guild.id,
-                        stake,
-                        start,
-                        now,
-                    )
-                    taking[index] = False
-                    await save()
-                    continue
-            else:
-                # A charged outcome proves the stake was taken, whatever the balance says.
-                refunding[index] = True
-                await save()
-            try:
-                await bank.deposit_credits(member, stake)
-            except Exception:
-                log.exception(
-                    "rpsarena: could not refund %s in guild %s", player_id, guild.id
-                )
+            if refunding[index] or taking[index]:
+                log.warning("rpsarena: unresolved transfer for %s in %s", player_id, token)
                 settled = False
                 continue
-            charged[index] = False
-            taking[index] = False
-            refunding[index] = False
-            await save()
+            async with self.account(player_id):
+                refunding[index] = True
+                await save()
+                try:
+                    await bank.deposit_credits(member, stake)
+                except Exception:
+                    log.exception("rpsarena: refund unconfirmed for %s in %s", player_id, token)
+                    settled = False
+                    continue
+                charged[index] = taking[index] = refunding[index] = False
+                await save()
         return settled
 
     async def _reconcile(
         self, guild: discord.Guild, match: dict, taken: Optional[List[bool]] = None
     ) -> bool:
-        """Finish a match left behind by a crash. The caller holds the guild lock.
-        A charged flag proves the stake was taken; only a lone taking flag relies on the
-        balance. Returns False while a refund or prize keeps failing."""
+        """Finish a recorded match under the guild lock without guessing from balances."""
         cfg = self.config.guild(guild)
         token = match.get("token")
         record = dict(await cfg.matches() or {}).get(token)
@@ -1827,42 +1823,23 @@ class RPSArena(commands.Cog):
         charged = [bool(flag) for flag in (record.get("charged") or [])][:2]
         charged += [False] * (2 - len(charged))
         winner_index = 0 if int(record.get("p1") or 0) == winner else 1
-        if not charged[winner_index] or record.get("paid"):
-            return True  # never charged, or the prize is already recorded as paid
-        before = record.get("before") or []
-        start = int(before[winner_index]) if len(before) > winner_index else None
-        member = _bank_member(guild, winner)
-
-        async def save(**changes) -> None:
-            matches = dict(await cfg.matches() or {})
-            if token not in matches:
-                return
-            matches[token] = {**matches[token], **changes}
-            await cfg.matches.set(matches)
-
+        if record.get("paid"):
+            return True
         if record.get("paying"):
-            # A prize was started before the crash: the balance decides whether it landed.
-            now = await bank.get_balance(member)
-            if start is not None and now == start - stake + prize:
-                await save(paid=True)
-                return True  # the prize is already in the balance
-            if start is None or now != start - stake:
-                log.error(
-                    "rpsarena: balance of %s in guild %s moved while the prize "
-                    "was pending; not paying",
-                    winner,
-                    guild.id,
-                )
-                # Resolved without a payment: the public text must keep a failure note.
-                await save(paid=True, unpaid=True)
-                return True
-        await save(paying=True)
-        try:
-            await bank.deposit_credits(member, prize)
-        except Exception:
-            log.exception("rpsarena: could not pay %s in guild %s", winner, guild.id)
+            log.warning("rpsarena: unresolved prize for %s in %s", winner, token)
             return False
-        await save(paid=True)
+        if not charged[winner_index]:
+            return True
+        async with self.account(winner):
+            record["paying"] = True
+            await self._save_match(cfg, record)
+            try:
+                await bank.deposit_credits(_bank_member(guild, winner), prize)
+            except Exception:
+                log.exception("rpsarena: prize unconfirmed for %s in %s", winner, token)
+                return False
+            record["paid"] = True
+            await self._save_match(cfg, record)
         return True
 
     async def _save_match(self, cfg, match: dict) -> None:
@@ -1870,43 +1847,39 @@ class RPSArena(commands.Cog):
         matches[match["token"]] = match
         await cfg.matches.set(matches)
 
+    async def _take_stake(self, member, record, index, save):
+        """The guild lock is held. Never persist a snapshot from an earlier preflight."""
+        async with self.account(member.id):
+            stake = int(record["stake"])
+            before = await bank.get_balance(member)
+            limit = await bank.get_max_balance(member.guild)
+            if before < stake or (limit and before + stake > limit):
+                return False
+            record["before"][index] = before
+            record["taking"][index] = True
+            try:
+                await save(record)
+            except Exception:
+                # No bank call was made. The caller can safely cancel this seat.
+                record["taking"][index] = False
+                raise
+            await bank.withdraw_credits(member, stake)
+            record["charged"][index] = True
+            record["taking"][index] = False
+            await save(record)
+            return True
+
     async def _charge_pair(
         self, guild: discord.Guild, match: dict, ia, ib
     ) -> str:
-        """Withdraw both stakes for a match that is already recorded. The caller holds
-        the guild lock. The intent is saved before the money moves; the outcome follows
-        the withdrawal. Only a lone intent needs the balance to decide. Returns an error
-        message, or "" when both stakes are taken."""
+        """Charge one seat at a time. A successful bank return proves the withdrawal."""
         cfg = self.config.guild(guild)
-        completed = [False, False]
         try:
-            match["before"][0] = await bank.get_balance(ia)
-            match["taking"][0] = True
-            await self._save_match(cfg, match)
-            try:
-                await bank.withdraw_credits(ia, int(match["stake"]))
-            except Exception:
-                # Withdrawal failed: take the intent back, best effort.
-                match["taking"][0] = False
-                await self._save_match(cfg, match)
-                raise
-            completed[0] = True
-            match["charged"][0] = True
-            match["taking"][0] = False
-            await self._save_match(cfg, match)
-            match["before"][1] = await bank.get_balance(ib)
-            match["taking"][1] = True
-            await self._save_match(cfg, match)
-            try:
-                await bank.withdraw_credits(ib, int(match["stake"]))
-            except Exception:
-                match["taking"][1] = False
-                await self._save_match(cfg, match)
-                raise
-            completed[1] = True
-            match["charged"][1] = True
-            match["taking"][1] = False
-            await self._save_match(cfg, match)
+            for index, member in enumerate((ia, ib)):
+                if not await self._take_stake(
+                    member, match, index, lambda row: self._save_match(cfg, row)
+                ):
+                    raise ValueError("stake no longer affordable")
         except Exception:
             log.exception("rpsarena: withdrawal failed")
             try:
@@ -1917,7 +1890,7 @@ class RPSArena(commands.Cog):
             except Exception:
                 log.exception("rpsarena: could not mark the failed match cancelled")
             try:
-                if await self._reconcile(guild, match, taken=completed):
+                if await self._reconcile(guild, match, taken=match["charged"]):
                     stored_matches = dict(await cfg.matches() or {})
                     stored_matches.pop(match["token"], None)
                     await cfg.matches.set(stored_matches)
@@ -1936,13 +1909,123 @@ class RPSArena(commands.Cog):
             return text + " 奖励发放失败，请联系管理员。"
         return text
 
-    async def _recover_guild(self, guild: discord.Guild) -> None:
+    @staticmethod
+    def _unconfirmed(data):
+        """Enumerate only operations with a durable intent and no acknowledgement."""
+        for store in ("matches", "bridge_tables"):
+            for record in data[store].values():
+                if record.get("paying") and not record.get("paid"):
+                    prize = record.get("prize") or 2 * record["stake"] * 90 // 100
+                    yield record, "paying", None, record["winner"], prize
+                players = record.get("players") or [record.get("p1"), record.get("p2")]
+                for flag in ("taking", "refunding"):
+                    for i, pending in enumerate(record.get(flag, [])):
+                        if pending:
+                            delta = record["stake"] * (-1 if flag == "taking" else 1)
+                            yield record, flag, i, players[i], delta
+        witch_row = data.get("witch_table") or {}
+        if witch_row:
+            verdict = witch_row.get("verdict") or {}
+            actual = int(verdict.get("bonus_actual") or 0)
+            if verdict.get("bonus_taking") and not verdict.get("bonus_taken") and actual > 0:
+                yield witch_row, "witch_bonus", None, int(verdict["loser"]), -actual
+            if verdict.get("paying") and not verdict.get("paid"):
+                amount = int(verdict.get("prize") or 0) + actual
+                yield witch_row, "witch_paying", None, int(verdict["winner"]), amount
+            players = witch_row.get("players") or []
+            stake = int(witch_row.get("stake") or WITCH_STAKE)
+            for flag in ("taking", "refunding"):
+                for i, pending in enumerate(witch_row.get(flag, [])):
+                    if pending and i < len(players):
+                        delta = stake * (-1 if flag == "taking" else 1)
+                        yield witch_row, f"witch_{flag}", i, int(players[i]), delta
+        for row in data["payouts"]:
+            if row.get("paying") and not row.get("paid"):
+                yield row, "paying", None, row["id"], row["amount"]
+
+    async def _review_transfer(self, guild, action, receipt):
+        """Assign one-use IDs lazily, including to records from older versions."""
+        cfg = self.config.guild(guild)
+        async with self._lock(guild):
+            data = await cfg.all()
+            lines = []
+            for row, flag, index, uid, delta in self._unconfirmed(data):
+                key = f"{flag}:{index}"
+                if action == "查询":
+                    review = row.get("review") or {}
+                    row["review"] = review
+                    token = review.setdefault(key, secrets.token_hex(8))
+                    lines.append(f"<@{uid}> {delta:+d} · {token}")
+                elif receipt and row.get("review", {}).get(key) == receipt:
+                    executed = action == "已执行"
+                    del row["review"][key]
+                    if flag == "paying":
+                        row.update(paying=False, paid=executed)
+                    elif flag == "witch_bonus":
+                        verdict = row.setdefault("verdict", {})
+                        verdict["bonus_taking"] = False
+                        verdict["bonus_taken"] = executed
+                        if not executed:
+                            verdict["bonus_actual"] = 0
+                    elif flag == "witch_paying":
+                        verdict = row.setdefault("verdict", {})
+                        verdict["paying"] = False
+                        verdict["paid"] = executed
+                    elif flag == "witch_taking":
+                        row["taking"][index] = False
+                        row["charged"][index] = executed
+                        if row.get("state") != "finished":
+                            row["state"] = "cancelled"
+                    elif flag == "witch_refunding":
+                        row["refunding"][index] = False
+                        row["charged"][index] = not executed
+                        if row.get("state") != "finished":
+                            row["state"] = "cancelled"
+                    else:
+                        row[flag][index] = False
+                        row["charged"][index] = executed if flag == "taking" else not executed
+                        row["cancelled"] = True
+                    await cfg.set(data)
+                    return ["已记录核对结果。"], row.get("token", "")
+            if lines:
+                await cfg.set(data)
+            return lines or ["没有匹配的待核对转账。"], None
+
+    @commands.command(name="天梯对账")
+    @commands.guild_only()
+    @commands.admin_or_permissions(manage_guild=True)
+    async def review_transfer(self, ctx, action: str = "查询", receipt: str = ""):
+        """猜拳、断桥、二桃及赛季款项。核实后使用 已执行/未执行 编号。"""
+        if action not in ("查询", "已执行", "未执行"):
+            await ctx.send("可用操作：查询、已执行 编号、未执行 编号。")
+            return
+        try:
+            lines, token = await self._review_transfer(ctx.guild, action, receipt)
+            if token:
+                # Never run startup recovery on unrelated live games.
+                await self._recover_guild(ctx.guild, only=token)
+            if token is not None:
+                await self._bridge_tick_recover(ctx.guild)
+                await self._witch_tick_recover(ctx.guild)
+                lines.append("未结清的款项会在下次恢复或结算检查时重试，请再次查询未结款项。")
+        except Exception:
+            log.exception("rpsarena: review failed in %s", ctx.guild.id)
+            lines = ["对账中断，请重新查询后再操作。"]
+        for i in range(0, len(lines), 20):
+            message = await ctx.send(
+                "\n".join(lines[i:i + 20]), allowed_mentions=discord.AllowedMentions.none()
+            )
+            self._schedule_delete(message, ctx.guild)
+
+    async def _recover_guild(self, guild: discord.Guild, only=None) -> None:
         cfg = self.config.guild(guild)
         refunded = []
         decided = []
         async with self._lock(guild):
             data = await cfg.all()
             for token, record in list((data.get("matches") or {}).items()):
+                if only is not None and token != only:
+                    continue
                 if await self._reconcile(guild, record):
                     matches = dict(await cfg.matches() or {})
                     current = matches.pop(token, record)
@@ -1990,7 +2073,7 @@ class RPSArena(commands.Cog):
                 await cfg.matches.set(matches)
             else:
                 failed = True
-        text = "退还押注时找不到玩家，请联系管理员。" if failed else result
+        text = "退还押注的结果待核对，请联系管理员。" if failed else result
         summary = f"<@{recorded['p1']}> vs <@{recorded['p2']}> · {text}"
         announced = await self._post_result(guild, data, summary)
         await self._edit_match_message(guild, recorded, text, show_actions=not announced)
@@ -2067,8 +2150,6 @@ class RPSArena(commands.Cog):
                 "winner": winner_id,
                 "prize": prize,
                 "fee": fee,
-                # Recorded before the deposit, so a crash can never pay the prize twice.
-                "paying": True,
                 # The final public text, so recovery can rewrite a message left behind.
                 "text": final,
             }
@@ -2130,18 +2211,10 @@ class RPSArena(commands.Cog):
             await loser_cfg.games.set(loser_games + 1)
             await loser_cfg.season.set(season)
             await loser_cfg.stat_day.set(today)
-            try:
-                await bank.deposit_credits(_bank_member(guild, winner_id), prize)
-            except Exception:
-                log.exception("rpsarena: payout failed")
-                failed = True
-            else:
-                verdict = {**verdict, "paid": True}
+            failed = not await self._reconcile(guild, verdict)
+            if not failed:
                 matches = dict(await cfg.matches() or {})
-                if token in matches:
-                    matches[token] = verdict
-                    await cfg.matches.set(matches)
-                matches.pop(token, None)
+                verdict = matches.pop(token)
                 await cfg.matches.set(matches)
         reward = f"胜者获得 {prize} {currency}"
         if failed:
@@ -2151,7 +2224,7 @@ class RPSArena(commands.Cog):
         await self._edit_match_message(
             guild,
             verdict,
-            final + " 奖励发放失败，将在下次启动时补发。" if failed else final,
+            final + " 奖励发放失败或结果待核对，请联系管理员。" if failed else final,
             show_actions=not announced,
         )
         self._match_messages.pop(token, None)
@@ -2193,6 +2266,10 @@ class RPSArena(commands.Cog):
             if not await self._on_current_panel(interaction, data, panel_id):
                 return
         view = self._track_view(GameMenuView(self, panel_id))
+        minority = self.bot.get_cog("Minority")
+        if minority and not await self.bot.cog_disabled_in_guild(minority, guild):
+            view.choose.add_option(label="少数派开桌 · 20", value="minority_open")
+            view.choose.add_option(label="少数派加入 · 20", value="minority_join")
         try:
             await interaction.response.send_message(
                 "请选择要进行的操作：", view=view, ephemeral=True
@@ -2699,9 +2776,7 @@ class RPSArena(commands.Cog):
                 if not await bank.can_spend(interaction.user, stake):
                     reply = f"你的余额不足，需要 {stake} {currency}。"
                     return
-                # "before" is each player's balance before the stakes were taken. It is
-                # re-read just before each intent write, so a refund can tell whether the
-                # withdrawal actually moved money.
+                # Preflight only. Each charge checks again under the account lock.
                 before = [
                     await bank.get_balance(challenger),
                     await bank.get_balance(interaction.user),
@@ -2730,7 +2805,7 @@ class RPSArena(commands.Cog):
                     "p2": user_id,
                     "stake": stake,
                     "token": secrets.token_hex(8),
-                    "before": before,
+                    "before": [0, 0],
                     "charged": [False, False],
                     "taking": [False, False],
                 }
@@ -2780,10 +2855,38 @@ class RPSArena(commands.Cog):
             if not self._unloaded:
                 await self._cancel_match(guild, match, "对局异常，押注已退还。")
 
+    async def _minority_payment_pending(self, data, uid):
+        if await bank.is_global():
+            return any(_minority_busy(d, uid) for d in (await self.config.all_guilds()).values())
+        return _minority_busy(data, uid)
+
+    async def _stake_payment_pending(self, guild, data, uid):
+        def has_stake(gid, d):
+            if self._witch_busy(gid, uid):
+                return True
+            witch_table = d.get("witch_table") or {}
+            if any(int(p or 0) == uid for p in (witch_table.get("players") or [])):
+                return True
+            return any(
+                int(p or 0) == uid
+                for table in (d.get("bridge_tables") or {}).values()
+                for p in (table.get("players") or [])
+            )
+
+        if await bank.is_global():
+            for gid, d in (await self.config.all_guilds()).items():
+                if has_stake(int(gid), d):
+                    return True
+            for table in self._witch_tables.values():
+                if any(int(p or 0) == uid for p in (table.get("players") or [])):
+                    return True
+            return False
+        return has_stake(guild.id, data)
+
     async def _on_claim(
         self, interaction: discord.Interaction, command: bool = False
     ) -> None:
-        if command:
+        if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
         reply = await self._claim_reply(interaction, command=command)
         if reply is None:
@@ -2802,7 +2905,7 @@ class RPSArena(commands.Cog):
             await self._reply(interaction, "只能在服务器中使用。")
             return None
         reply = ""
-        async with self._lock(guild):
+        async with self._lock(guild), self.account(interaction.user.id):
             data = await self.config.guild(guild).all()
             if not await self._on_current_panel(
                 interaction, data, panel_id, command=command
@@ -2828,6 +2931,10 @@ class RPSArena(commands.Cog):
                         f"救济金只在余额低于 {STAKE_MIN} {currency} 时可领，"
                         f"你当前的余额是 {balance} {currency}。"
                     )
+                elif await self._minority_payment_pending(data, interaction.user.id):
+                    reply = "少数派还有入场费或奖金未结清，退桌或结算后再来领取。"
+                elif await self._stake_payment_pending(guild, data, interaction.user.id):
+                    reply = "你还有未结清的毒桃宴或断桥款项，退桌或结算后再来领取。"
                 elif max_balance and balance + DAILY_CREDITS > max_balance:
                     reply = "余额将超过上限，无法领取。"
                 else:
@@ -3052,7 +3159,7 @@ class RPSArena(commands.Cog):
                 # a pending or failed refund is never called a refund.
                 if post_record is not None and post_record.get("cancelled"):
                     if any(bool(flag) for flag in (post_record.get("charged") or [])):
-                        text = "退还押注时找不到玩家，请联系管理员。"
+                        text = "退还押注的结果待核对，请联系管理员。"
                     else:
                         text = (
                             "对局因重启取消，押注已退回。"
@@ -3258,7 +3365,8 @@ class RPSArena(commands.Cog):
     def _bridge_abort_text(self, record: Optional[dict], cleared: bool) -> str:
         text = str((record or {}).get("text") or "断桥已取消，押注已退回。")
         if cleared:
-            return text
+            return text.replace("扣款待核对", "账款已结清")
+        text = text.replace("押注已退回", "押注待核对")
         return text + " 退还押注时遇到问题，请联系管理员。"
 
     async def _bridge_live(
@@ -3427,8 +3535,8 @@ class RPSArena(commands.Cog):
                             "stake": int(BRIDGE_TICKET),
                             "host_id": int(interaction.user.id),
                             "players": [int(interaction.user.id)],
-                            "before": [int(before)],
-                            "taking": [True],
+                            "before": [0],
+                            "taking": [False],
                             "charged": [False],
                             "refunding": [False],
                             "created_at": now,
@@ -3438,41 +3546,21 @@ class RPSArena(commands.Cog):
                             "verdict": {},
                             "text": "",
                         }
-                        tables = dict(data.get("bridge_tables") or {})
-                        tables[token] = record
-                        await cfg.bridge_tables.set(tables)
                         try:
-                            await bank.withdraw_credits(
-                                interaction.user, BRIDGE_TICKET
+                            paid = await self._take_stake(
+                                interaction.user, record, 0,
+                                lambda row: cfg.bridge_tables.set({token: row}),
                             )
                         except Exception:
-                            log.exception("rpsarena: bridge open withdrawal failed")
-                            if await self._refund_charged(
-                                guild, record, store="bridge_tables", only=[0]
-                            ):
-                                tables = dict(await cfg.bridge_tables() or {})
-                                tables.pop(token, None)
-                                await cfg.bridge_tables.set(tables)
-                                reply = "扣款失败，断桥桌未创建。"
-                            else:
-                                aborted = await self._bridge_abort_locked(
-                                    guild,
-                                    token,
-                                    "扣款失败，断桥桌已取消，押注待退还。",
-                                )
-                                reply = "扣款失败，断桥桌已取消，押注待退还。"
+                            log.exception("rpsarena: bridge open interrupted")
+                            aborted = await self._bridge_abort_locked(
+                                guild, token, "断桥已取消，扣款待核对。"
+                            )
+                            reply = "扣款失败，断桥已取消，请联系管理员。"
                         else:
-                            tables = dict(await cfg.bridge_tables() or {})
-                            current = tables.get(token)
-                            if current is not None:
-                                current = {
-                                    **current,
-                                    "charged": [True],
-                                    "taking": [False],
-                                }
-                                tables[token] = current
-                                await cfg.bridge_tables.set(tables)
-                                record = current
+                            if not paid:
+                                reply = "余额已变动，断桥桌未创建。"
+                        if not reply:
                             self._bridge_interactions[token] = {
                                 int(interaction.user.id): interaction
                             }
@@ -3564,85 +3652,30 @@ class RPSArena(commands.Cog):
                                 **record,
                                 "players": list(record.get("players") or [])
                                 + [int(interaction.user.id)],
-                                "before": list(record.get("before") or []) + [int(before)],
-                                "taking": list(record.get("taking") or []) + [True],
+                                "before": list(record.get("before") or []) + [0],
+                                "taking": list(record.get("taking") or []) + [False],
                                 "charged": list(record.get("charged") or []) + [False],
                                 "refunding": list(record.get("refunding") or []) + [False],
                             }
-                            tables[chosen] = record
-                            await cfg.bridge_tables.set(tables)
+                            async def save_seat(row):
+                                tables[chosen] = row
+                                await cfg.bridge_tables.set(tables)
+
                             try:
-                                await bank.withdraw_credits(
-                                    interaction.user, BRIDGE_TICKET
+                                paid = await self._take_stake(
+                                    interaction.user, record, index, save_seat
                                 )
                             except Exception:
-                                log.exception("rpsarena: bridge join withdrawal failed")
-                                if await self._refund_charged(
-                                    guild,
-                                    record,
-                                    store="bridge_tables",
-                                    only=[index],
-                                ):
-                                    tables = dict(await cfg.bridge_tables() or {})
-                                    current = tables.get(chosen)
-                                    if current is not None:
-                                        players = list(current.get("players") or [])
-                                        if index < len(players):
-                                            players.pop(index)
-                                        current = {
-                                            **current,
-                                            "players": players,
-                                        }
-                                        for key in (
-                                            "before",
-                                            "taking",
-                                            "charged",
-                                            "refunding",
-                                        ):
-                                            values = list(current.get(key) or [])
-                                            if index < len(values):
-                                                values.pop(index)
-                                            current[key] = values
-                                        tables[chosen] = current
-                                        await cfg.bridge_tables.set(tables)
-                                        card = (
-                                            current,
-                                            self._bridge_wait_text(current),
-                                        )
-                                    reply = "扣款失败，未能入座。"
-                                else:
-                                    record, cleared = await self._bridge_abort_locked(
-                                        guild,
-                                        chosen,
-                                        "扣款失败，断桥已取消，押注待退还。",
-                                    )
-                                    card = (
-                                        record or {},
-                                        self._bridge_abort_text(record, cleared),
-                                    )
-                                    reply = (
-                                        "扣款失败，断桥已取消，押注待退还。"
-                                    )
+                                log.exception("rpsarena: bridge join interrupted")
+                                record, cleared = await self._bridge_abort_locked(
+                                    guild, chosen, "断桥已取消，扣款待核对。"
+                                )
+                                card = (record or {}, self._bridge_abort_text(record, cleared))
+                                reply = "扣款失败，断桥已取消，请联系管理员。"
                             else:
-                                tables = dict(await cfg.bridge_tables() or {})
-                                current = tables.get(chosen)
-                                if current is not None:
-                                    charged = list(current.get("charged") or [])
-                                    taking = list(current.get("taking") or [])
-                                    while len(charged) <= index:
-                                        charged.append(False)
-                                    while len(taking) <= index:
-                                        taking.append(False)
-                                    charged[index] = True
-                                    taking[index] = False
-                                    current = {
-                                        **current,
-                                        "charged": charged,
-                                        "taking": taking,
-                                    }
-                                    tables[chosen] = current
-                                    await cfg.bridge_tables.set(tables)
-                                    record = current
+                                if not paid:
+                                    reply = "余额已变动，未能入座。"
+                            if not reply:
                                 self._bridge_interactions.setdefault(chosen, {})[
                                     int(interaction.user.id)
                                 ] = interaction
@@ -4259,12 +4292,8 @@ class RPSArena(commands.Cog):
                         [rating for rating, _games, _wins, _losses in seats], score_list
                     )
                     currency = await bank.get_currency_name(guild)
-                    before = [
-                        await bank.get_balance(_bank_member(guild, player_id))
-                        for player_id in players
-                    ]
                     entries, fee, leftover = bridge.payout_entries(
-                        players, score_list, total, before
+                        players, score_list, total, ()
                     )
                     ratings_map = {}
                     for seat, player_id in enumerate(players):
@@ -4339,11 +4368,13 @@ class RPSArena(commands.Cog):
         text = str(outcome.get("text") or "")
         token = str(outcome.get("token") or "")
         record = outcome.get("record") or {"token": token}
-        if outcome.get("failed"):
-            if record.get("verdict"):
+        if record.get("verdict"):
+            if outcome.get("failed"):
                 text += " 奖金发放失败，将在下次启动时补发。"
-            else:
-                text += " 押注暂时无法退还，请联系管理员。"
+        else:
+            # A cleared refund replaces the stored "扣款待核对" flag with the
+            # settled wording instead of leaving the stale note on the card.
+            text = self._bridge_abort_text(record, bool(outcome.get("cleared")))
         settled = bool(record.get("verdict") and outcome.get("cleared"))
         if settled:
             posted = await self._post_bridge_final(guild, record, text)
@@ -5090,7 +5121,7 @@ class RPSArena(commands.Cog):
                                 "p2": winner_id,
                                 "stake": stake,
                                 "token": secrets.token_hex(8),
-                                "before": before,
+                                "before": [0, 0],
                                 "charged": [False, False],
                                 "taking": [False, False],
                             }
@@ -5145,11 +5176,6 @@ class RPSArena(commands.Cog):
             user = await self.bot.fetch_user(user_id)
         await user.send(CODE_MESSAGE.format(code=code))
 
-    async def _return_to_pool(self, guild: discord.Guild, amount: int) -> None:
-        if amount:
-            cfg = self.config.guild(guild)
-            await cfg.pool.set(int(await cfg.pool() or 0) + amount)
-
     async def _pay_payouts(self, guild: discord.Guild, entries):
         """Pay stored payout entries. The caller holds the guild lock.
         An entry with a code stays, marked paid, until its DM is attempted; an entry
@@ -5168,7 +5194,6 @@ class RPSArena(commands.Cog):
             rank = int(entry.get("rank") or 0)
             amount = int(entry.get("amount") or 0)
             code = str(entry.get("code") or "")
-            before = int(entry.get("before") or 0)
             member = _bank_member(guild, player_id)
             if entry.get("paid"):
                 # The prize is already in the balance; only the code is still owed.
@@ -5181,68 +5206,43 @@ class RPSArena(commands.Cog):
                 await cfg.payouts.set(remaining)
                 continue
             if entry.get("paying"):
-                now = await bank.get_balance(member)
-                if now == before + amount:
-                    # Paid before the crash; the row and the code are still owed.
-                    paid.append((rank, player_id, amount))
-                    if code:
-                        entry = {**entry, "paid": True}
-                        remaining[index] = entry
-                        await cfg.payouts.set(remaining)
-                        codes.append((player_id, rank, code, entry))
-                        index += 1
-                        continue
-                    remaining.pop(index)
-                    await cfg.payouts.set(remaining)
-                    continue
-                if now != before:
-                    log.error(
-                        "rpsarena: payout for %s in guild %s moved mid-payout; "
-                        "returning %s to the pool",
-                        player_id,
-                        guild.id,
-                        amount,
-                    )
-                    await self._return_to_pool(guild, amount)
-                    notes.append(
-                        f"{rank}. <@{player_id}> — 余额已变动，{amount} {currency} 已退回奖池"
-                    )
-                    remaining.pop(index)
-                    await cfg.payouts.set(remaining)
-                    continue
-            if amount:
-                max_balance = await bank.get_max_balance(guild)
-                if max_balance and await bank.get_balance(member) + amount > max_balance:
-                    await self._return_to_pool(guild, amount)
-                    notes.append(
-                        f"{rank}. <@{player_id}> — 余额达到上限，{amount} {currency} 已退回奖池"
-                    )
-                    remaining.pop(index)
-                    await cfg.payouts.set(remaining)
-                    continue
-                if not entry.get("paying"):
-                    entry = {**entry, "paying": True}
-                    remaining[index] = entry
-                    await cfg.payouts.set(remaining)
-                try:
-                    await bank.deposit_credits(member, amount)
-                except Exception:
-                    log.exception(
-                        "rpsarena: payout failed for %s in guild %s", player_id, guild.id
-                    )
-                    index += 1
-                    continue  # leave it for the next attempt
-            paid.append((rank, player_id, amount))
-            if code:
-                # Keep the entry until the DM is attempted; the code leaves with it.
-                entry = {**entry, "paid": True}
-                remaining[index] = entry
-                await cfg.payouts.set(remaining)
-                codes.append((player_id, rank, code, entry))
+                # Unrelated deposits and purchases can imitate either balance.
                 index += 1
                 continue
-            remaining.pop(index)
-            await cfg.payouts.set(remaining)
+            async with self.account(player_id):
+                if amount:
+                    before = await bank.get_balance(member)
+                    limit = await bank.get_max_balance(guild)
+                    if limit and before + amount > limit:
+                        # No transfer attempted. Return the reserved funds atomically.
+                        remaining.pop(index)
+                        data = await cfg.all()
+                        data.update(pool=data["pool"] + amount, payouts=remaining)
+                        await cfg.set(data)
+                        notes.append(
+                            f"{rank}. <@{player_id}> — 余额达到上限，{amount} {currency} 已退回奖池"
+                        )
+                        continue
+                    entry = {**entry, "before": before, "paying": True}
+                    remaining[index] = entry
+                    await cfg.payouts.set(remaining)
+                    try:
+                        await bank.deposit_credits(member, amount)
+                    except Exception:
+                        log.exception("rpsarena: payout unconfirmed for %s in %s", player_id, guild.id)
+                        index += 1
+                        continue
+                paid.append((rank, player_id, amount))
+                if code:
+                    # Keep the entry until the DM is attempted; the code leaves with it.
+                    entry = {**entry, "paid": True}
+                    remaining[index] = entry
+                    await cfg.payouts.set(remaining)
+                    codes.append((player_id, rank, code, entry))
+                    index += 1
+                    continue
+                remaining.pop(index)
+                await cfg.payouts.set(remaining)
         return paid, codes, notes, not remaining
 
     async def _drop_delivery(
@@ -5298,7 +5298,12 @@ class RPSArena(commands.Cog):
             if data.get("witch_table") and not self._witch_for_guild(guild.id)[0]:
                 if await self._witch_retry_orphan_locked(guild, data):
                     data = await cfg.all()
-            if data.get("matches") or data.get("bridge_tables") or data.get("witch_table"):
+            if (
+                data.get("matches")
+                or data.get("bridge_tables")
+                or data.get("witch_table")
+                or _minority_live(data)
+            ):
                 return False
             if data.get("payouts"):
                 paid, delivered_codes, failed_notes, _ = await self._pay_payouts(
@@ -5346,14 +5351,12 @@ class RPSArena(commands.Cog):
                         scheduled.add(code)  # never promised twice in one run
                     if amount == 0 and not code:
                         continue
-                    before = await bank.get_balance(_bank_member(guild, row[0]))
                     payouts.append(
                         {
                             "id": row[0],
                             "rank": rank,
                             "amount": amount,
                             "code": code,
-                            "before": before,
                         }
                     )
                 # One write promises every prize and advances the season, so a crash at any
@@ -5470,6 +5473,7 @@ class RPSArena(commands.Cog):
                 data.get("matches")
                 or data.get("bridge_tables")
                 or data.get("witch_table")
+                or _minority_live(data)
             ):
                 continue  # the settlement happens after every match and table ends
             season_end = int(data.get("season_end") or 0)
@@ -5487,15 +5491,15 @@ class RPSArena(commands.Cog):
         cfg = self.config.guild(guild)
         async with self._lock(guild):
             data = await cfg.all()
-            if data.get("matches") or data.get("bridge_tables"):
+            if data.get("matches") or data.get("bridge_tables") or _minority_live(data):
                 raise commands.UserFeedbackCheckFailure(
-                    "有未结算的对局、断桥桌或毒桃宴，无法重开天梯。"
+                    "有未结算的对局、断桥桌、毒桃宴或少数派，无法重开天梯。"
                 )
             if data.get("witch_table") and not self._witch_for_guild(guild.id)[0]:
                 await self._witch_retry_orphan_locked(guild, data)
             if data.get("witch_table"):
                 raise commands.UserFeedbackCheckFailure(
-                    "有未结算的对局、断桥桌或毒桃宴，无法重开天梯。"
+                    "有未结算的对局、断桥桌、毒桃宴或少数派，无法重开天梯。"
                 )
             await cfg.pending.set({})
             self._forget_challenges(guild.id)
@@ -5524,6 +5528,8 @@ class RPSArena(commands.Cog):
         witch_failed = False
         async with self._lock(guild):
             data = await cfg.all()
+            if _minority_live(data):
+                raise commands.UserFeedbackCheckFailure("少数派正在进行，请先结束对局。")
             for token, record in list((data.get("matches") or {}).items()):
                 if not record.get("winner"):
                     # A cancelled record can never be settled or paid as a win later.
@@ -5645,6 +5651,7 @@ class RPSArena(commands.Cog):
             "base_text",
             "text",
             "verdict",
+            "review",
         )
         if record.get("state") == "finished":
             keys += ("eaten", "reveal")
@@ -5655,6 +5662,8 @@ class RPSArena(commands.Cog):
                 value = list(value)
             elif isinstance(value, dict):
                 value = dict(value)
+            elif key == "review" and value is None:
+                value = {}
             stored[key] = value
         return stored
 
@@ -5702,33 +5711,36 @@ class RPSArena(commands.Cog):
             while len(values) <= index:
                 values.append(0 if key == "before" else False)
             table[key] = values
-        try:
-            before = int(await bank.get_balance(_bank_member(guild, user_id)))
-        except Exception:
-            log.exception("rpsarena: could not read the balance for %s", user_id)
-            return "bank"
-        table["before"][index] = before
-        table["taking"][index] = True
-        table["charged"][index] = False
-        table["refunding"][index] = False
-        if not await self._witch_persist(guild, table):
+        async with self.account(user_id):
+            try:
+                before = int(await bank.get_balance(_bank_member(guild, user_id)))
+            except Exception:
+                log.exception("rpsarena: could not read the balance for %s", user_id)
+                return "bank"
+            if before < stake:
+                return "bank"
+            table["before"][index] = before
+            table["taking"][index] = True
+            table["charged"][index] = False
+            table["refunding"][index] = False
+            if not await self._witch_persist(guild, table):
+                table["taking"][index] = False
+                return "store"
+            try:
+                await bank.withdraw_credits(_bank_member(guild, user_id), stake)
+            except Exception:
+                log.exception("rpsarena: could not charge the witch stake for %s", user_id)
+                # Keep the intent: the bank may have moved the money before raising.
+                # Reconcile via explicit admin confirmation instead of guessing.
+                await self._witch_persist(guild, table)
+                return "bank"
+            table["charged"][index] = True
             table["taking"][index] = False
-            return "store"
-        try:
-            await bank.withdraw_credits(_bank_member(guild, user_id), stake)
-        except Exception:
-            log.exception("rpsarena: could not charge the witch stake for %s", user_id)
-            # Keep the intent: the bank may have moved the money before raising.
-            # The abort/refund path reconciles it against the saved balance.
-            await self._witch_persist(guild, table)
-            return "bank"
-        table["charged"][index] = True
-        table["taking"][index] = False
-        if not await self._witch_persist(guild, table):
-            log.warning(
-                "rpsarena: could not save the witch charge outcome in guild %s",
-                guild.id,
-            )
+            if not await self._witch_persist(guild, table):
+                log.warning(
+                    "rpsarena: could not save the witch charge outcome in guild %s",
+                    guild.id,
+                )
         return ""
 
     async def _witch_refund_locked(
@@ -5809,114 +5821,46 @@ class RPSArena(commands.Cog):
         settled = True
         for index in selected:
             player_id = players[index]
-            if not player_id or not (charged[index] or taking[index]):
+            if not player_id or not (charged[index] or taking[index] or refunding[index]):
                 continue
             member = _bank_member(guild, player_id)
-            start = (
-                int(before[index])
-                if index < len(before) and before[index] is not None
-                else None
-            )
-            if refunding[index]:
+            if refunding[index] or taking[index]:
+                log.warning(
+                    "rpsarena: unresolved witch transfer for %s in %s",
+                    player_id,
+                    uid,
+                )
+                settled = False
+                continue
+            async with self.account(player_id):
                 try:
-                    now = int(await bank.get_balance(member))
+                    baseline = int(await bank.get_balance(member))
                 except Exception:
                     log.exception(
-                        "rpsarena: could not read the refund balance for %s",
+                        "rpsarena: could not read the refund baseline for %s",
                         player_id,
                     )
                     settled = False
                     continue
-                baseline = refund_before[index]
-                if baseline is not None:
-                    baseline = int(baseline)
-                    if now == baseline + stake:
-                        clear(index)
-                        if not await save():
-                            return False
-                        continue
-                    if now != baseline:
-                        log.error(
-                            "rpsarena: balance of %s in guild %s moved while the "
-                            "witch refund was pending; keeping it owed",
-                            player_id,
-                            guild.id,
-                        )
-                        settled = False
-                        continue
-                elif start is not None and now == start - stake:
-                    pass  # legacy record: the stake is still out
-                elif start is not None and now == start:
-                    clear(index)
-                    if not await save():
-                        return False
-                    continue
-                else:
-                    log.error(
-                        "rpsarena: balance of %s in guild %s moved while the witch "
-                        "refund was pending; keeping it owed",
+                refund_before[index] = baseline
+                refunding[index] = True
+                if not await save():
+                    refunding[index] = False
+                    refund_before[index] = None
+                    return False
+                try:
+                    await bank.deposit_credits(member, stake)
+                except Exception:
+                    log.exception(
+                        "rpsarena: could not refund %s in guild %s",
                         player_id,
                         guild.id,
                     )
                     settled = False
                     continue
-            elif not charged[index]:
-                try:
-                    now = int(await bank.get_balance(member))
-                except Exception:
-                    log.exception(
-                        "rpsarena: could not read the intent balance for %s",
-                        player_id,
-                    )
-                    settled = False
-                    continue
-                if start is not None and now == start - stake:
-                    charged[index] = True
-                elif start is not None and now == start:
-                    taking[index] = False
-                    if not await save():
-                        return False
-                    continue
-                else:
-                    log.error(
-                        "rpsarena: intent of %s in guild %s is unresolved (stake %s, "
-                        "before %s, now %s); keeping it owed",
-                        player_id,
-                        guild.id,
-                        stake,
-                        start,
-                        now,
-                    )
-                    settled = False
-                    continue
-            try:
-                baseline = int(await bank.get_balance(member))
-            except Exception:
-                log.exception(
-                    "rpsarena: could not read the refund baseline for %s",
-                    player_id,
-                )
-                settled = False
-                continue
-            refund_before[index] = baseline
-            refunding[index] = True
-            if not await save():
-                refunding[index] = False
-                refund_before[index] = None
-                return False
-            try:
-                await bank.deposit_credits(member, stake)
-            except Exception:
-                log.exception(
-                    "rpsarena: could not refund %s in guild %s",
-                    player_id,
-                    guild.id,
-                )
-                settled = False
-                continue
-            clear(index)
-            if not await save():
-                return False
+                clear(index)
+                if not await save():
+                    return False
         return settled
 
     async def _witch_verdict_locked(
@@ -6213,15 +6157,11 @@ class RPSArena(commands.Cog):
         prize = int(verdict.get("prize") or 0)
         winner_member = _bank_member(guild, winner)
         try:
-            winner_balance = int(await bank.get_balance(winner_member))
-            max_balance = await bank.get_max_balance(guild)
             currency = await bank.get_currency_name(guild)
         except Exception:
             log.exception("rpsarena: could not read the witch payout capacity")
             return False
         capacity = None
-        if max_balance:
-            capacity = max(0, int(max_balance) - winner_balance)
 
         def bonus_available(amount: int, balance: int) -> int:
             available = min(amount, max(0, balance))
@@ -6276,19 +6216,28 @@ class RPSArena(commands.Cog):
         # Only a fresh settlement checks the cap here. An in-flight payout or
         # bonus must be reconciled first so a prize that already landed is not
         # counted as returned to the pool.
-        if (
-            not verdict.get("paid")
-            and not verdict.get("paying")
-            and not verdict.get("bonus_taking")
-            and capacity is not None
-            and capacity < prize
-        ):
-            collected = (
-                int(verdict.get("bonus_actual") or 0)
-                if verdict.get("bonus_taken")
-                else 0
-            )
-            return_capped_prize(collected)
+        async with self.account(winner):
+            try:
+                winner_balance = int(await bank.get_balance(winner_member))
+                max_balance = await bank.get_max_balance(guild)
+            except Exception:
+                log.exception("rpsarena: could not read the witch payout capacity")
+                return False
+            if max_balance:
+                capacity = max(0, int(max_balance) - winner_balance)
+            if (
+                not verdict.get("paid")
+                and not verdict.get("paying")
+                and not verdict.get("bonus_taking")
+                and capacity is not None
+                and capacity < prize
+            ):
+                collected = (
+                    int(verdict.get("bonus_actual") or 0)
+                    if verdict.get("bonus_taken")
+                    else 0
+                )
+                return_capped_prize(collected)
         pool_return = int(verdict.get("pool_return") or 0)
         if not verdict.get("committed"):
             flags = {"committed": True}
@@ -6303,11 +6252,16 @@ class RPSArena(commands.Cog):
                 return False
         due = int(verdict.get("bonus_due") or 0)
         if due > 0 and not verdict.get("bonus_taken"):
-            member = _bank_member(guild, int(verdict["loser"]))
-            if not verdict.get("bonus_taking"):
-                # First attempt: compute the bonus from the balance at settlement
-                # time, snapshot it and withdraw directly. Comparing to the pre-card
-                # balance could mistake someone else's transfer for our withdrawal.
+            if verdict.get("bonus_taking"):
+                log.warning(
+                    "rpsarena: unresolved witch bonus for %s in %s",
+                    verdict.get("loser"),
+                    record.get("token"),
+                )
+                return False
+            loser_id = int(verdict["loser"])
+            member = _bank_member(guild, loser_id)
+            async with self.account(loser_id):
                 try:
                     now = int(await bank.get_balance(member))
                 except Exception:
@@ -6332,80 +6286,11 @@ class RPSArena(commands.Cog):
                         log.exception(
                             "rpsarena: could not withdraw the witch streak bonus"
                         )
-                        return False  # the saved intent lets a retry reconcile
+                        return False  # keep bonus_taking for explicit admin review
                     verdict["bonus_taken"] = True
                     verdict["bonus_taking"] = False
                     if not await self._witch_persist(guild, record):
                         return False
-            else:
-                actual = int(verdict.get("bonus_actual") or 0)
-                if actual <= 0:
-                    verdict["bonus_taken"] = True
-                    verdict["bonus_taking"] = False
-                    if not await self._witch_persist(guild, record):
-                        return False
-                else:
-                    baseline = verdict.get("bonus_before")
-                    if baseline is None:
-                        baseline = verdict.get("loser_before")
-                    baseline = int(baseline or 0)
-                    try:
-                        now = int(await bank.get_balance(member))
-                    except Exception:
-                        log.exception(
-                            "rpsarena: could not re-read the witch loser balance"
-                        )
-                        return False
-                    if now == baseline - actual:
-                        verdict["bonus_taken"] = True
-                        verdict["bonus_taking"] = False
-                    elif now == baseline:
-                        available = bonus_available(actual, now)
-                        if available <= 0:
-                            verdict["bonus_actual"] = 0
-                            verdict["bonus_taken"] = True
-                            verdict["bonus_taking"] = False
-                        else:
-                            try:
-                                await bank.withdraw_credits(member, available)
-                            except Exception:
-                                log.exception(
-                                    "rpsarena: could not withdraw the witch "
-                                    "streak bonus"
-                                )
-                                return False
-                            verdict["bonus_actual"] = available
-                            verdict["bonus_taken"] = True
-                            verdict["bonus_taking"] = False
-                    else:
-                        # The withdrawal may have landed before the save failed,
-                        # and an external balance change hides which happened.
-                        # Keep the recorded bonus for payout and flag the
-                        # settlement instead of silently zeroing the money.
-                        log.error(
-                            "rpsarena: loser balance moved during the witch bonus "
-                            "(before %s, now %s); keeping %s for review",
-                            baseline,
-                            now,
-                            actual,
-                        )
-                        verdict["bonus_review"] = True
-                        verdict["bonus_taken"] = True
-                        verdict["bonus_taking"] = False
-                    if not await self._witch_persist(guild, record):
-                        return False
-        if (
-            not verdict.get("paid")
-            and not verdict.get("paying")
-            and capacity is not None
-            and capacity < prize
-        ):
-            collected = (
-                int(verdict.get("bonus_actual") or 0)
-                if verdict.get("bonus_taken")
-                else 0
-            )
-            return_capped_prize(collected)
         if due > 0:
             text_now = str(verdict.get("text") or "")
             if "彩头未收取" not in text_now and "已退回奖池" not in text_now:
@@ -6434,66 +6319,40 @@ class RPSArena(commands.Cog):
                 verdict["text"] = "\n".join(lines)
         if not verdict.get("paid"):
             winner = int(verdict.get("winner") or 0)
+            if verdict.get("paying"):
+                log.warning(
+                    "rpsarena: unresolved witch prize for %s in %s",
+                    winner,
+                    record.get("token"),
+                )
+                return False
             amount = int(verdict.get("prize") or 0) + int(
                 verdict.get("bonus_actual") or 0
             )
             member = _bank_member(guild, winner)
-            if not verdict.get("paying"):
-                # First attempt: pay directly. Only a retry compares balances.
+            async with self.account(winner):
                 try:
-                    verdict["winner_before"] = int(await bank.get_balance(member))
+                    winner_balance = int(await bank.get_balance(member))
+                    max_balance = await bank.get_max_balance(guild)
                 except Exception:
                     log.exception(
                         "rpsarena: could not read the witch winner balance for %s",
                         winner,
                     )
                     return False
-                verdict["paying"] = True
-                if not await self._witch_persist(guild, record):
-                    verdict["paying"] = False
-                    return False
-                try:
-                    await bank.deposit_credits(member, amount)
-                except errors.BalanceTooHigh:
-                    log.error(
-                        "rpsarena: winner %s in guild %s hit the balance cap; "
-                        "returning %s to the pool",
-                        winner,
-                        guild.id,
-                        amount,
+                if max_balance and winner_balance + prize > int(max_balance):
+                    collected = (
+                        int(verdict.get("bonus_actual") or 0)
+                        if verdict.get("bonus_taken")
+                        else 0
                     )
-                    verdict["pool_return"] = int(verdict.get("pool_return") or 0) + amount
-                    verdict["pool_returned"] = False
-                    verdict["paid"] = True
-                    verdict["unpaid"] = True
-                    verdict["text"] = (
-                        str(verdict.get("text") or "")
-                        + f"\n赢家余额达到上限，{amount} {currency} 已退回奖池。"
-                    )
-                except Exception:
-                    log.exception(
-                        "rpsarena: could not pay %s in guild %s", winner, guild.id
-                    )
-                    try:
-                        now = int(await bank.get_balance(member))
-                    except Exception:
+                    return_capped_prize(collected)
+                else:
+                    verdict["winner_before"] = winner_balance
+                    verdict["paying"] = True
+                    if not await self._witch_persist(guild, record):
+                        verdict["paying"] = False
                         return False
-                    if now != int(verdict.get("winner_before") or 0) + amount:
-                        return False
-                verdict["paid"] = True
-            else:
-                try:
-                    now = int(await bank.get_balance(member))
-                except Exception:
-                    log.exception(
-                        "rpsarena: could not re-read the witch winner balance for %s",
-                        winner,
-                    )
-                    return False
-                before = int(verdict.get("winner_before") or 0)
-                if now == before + amount:
-                    verdict["paid"] = True
-                elif now == before:
                     try:
                         await bank.deposit_credits(member, amount)
                     except errors.BalanceTooHigh:
@@ -6504,6 +6363,7 @@ class RPSArena(commands.Cog):
                             guild.id,
                             amount,
                         )
+                        verdict["paying"] = False
                         verdict["pool_return"] = (
                             int(verdict.get("pool_return") or 0) + amount
                         )
@@ -6516,27 +6376,14 @@ class RPSArena(commands.Cog):
                         )
                     except Exception:
                         log.exception(
-                            "rpsarena: could not pay %s in guild %s",
-                            winner,
-                            guild.id,
+                            "rpsarena: could not pay %s in guild %s", winner, guild.id
                         )
-                        return False
-                    verdict["paid"] = True
-                else:
-                    log.error(
-                        "rpsarena: balance of %s in guild %s moved while the witch "
-                        "prize was pending; not paying",
-                        winner,
-                        guild.id,
-                    )
-                    verdict["paid"] = True
-                    verdict["unpaid"] = True
-                    verdict["text"] = (
-                        str(verdict.get("text") or "")
-                        + "\n奖励发放失败，请联系管理员。"
-                    )
-            if not await self._witch_persist(guild, record):
-                return False
+                        return False  # keep paying for explicit admin review
+                    else:
+                        verdict["paying"] = False
+                        verdict["paid"] = True
+                if not await self._witch_persist(guild, record):
+                    return False
         if int(verdict.get("pool_return") or 0) > 0 and not verdict.get(
             "pool_returned"
         ):
@@ -6607,6 +6454,14 @@ class RPSArena(commands.Cog):
     ) -> bool:
         """Publish a decided result, replacing the card if it was deleted."""
         final = pending.get("final") or {}
+        try:
+            stored = await self.config.guild(guild).witch_table()
+        except Exception:
+            log.exception("rpsarena: could not read the stored witch result in guild %s", guild.id)
+            return False
+        if str((stored or {}).get("token") or "") == str(token) and stored.get("verdict"):
+            final["verdict"] = dict(stored["verdict"])
+            final["review"] = dict(stored.get("review") or {})
         if not await self._witch_settle_locked(guild, final):
             return False
         text = str(final.get("verdict", {}).get("text") or pending.get("text") or "")
@@ -6743,6 +6598,7 @@ class RPSArena(commands.Cog):
         A live in-memory table keeps waiting for its game to finish. A finished
         table whose settlement or card delivery failed is retried here so a long
         bank or Discord outage cannot block both players or the daily season."""
+        acted = False
         try:
             async with self._lock(guild):
                 if self._unloaded:
@@ -6752,6 +6608,7 @@ class RPSArena(commands.Cog):
                     return
                 if self._witch_for_guild(guild.id)[0]:
                     return
+                acted = True
                 await self._witch_retry_orphan_locked(guild, data)
         except asyncio.CancelledError:
             raise
@@ -6759,6 +6616,8 @@ class RPSArena(commands.Cog):
             log.exception(
                 "rpsarena: could not retry the witch table in guild %s", guild.id
             )
+        if acted and not self._unloaded:
+            await self._refresh(guild)
 
     async def _witch_retry_orphan(self, guild: discord.Guild) -> None:
         try:
@@ -7144,6 +7003,8 @@ class RPSArena(commands.Cog):
                         reply = "毒桃宴记录暂时清理不掉，请稍后再试。"
                     elif data.get("witch_table") or live_token:
                         reply = "已有毒桃宴，请先等它结束。"
+                    elif data.get("payouts"):
+                        reply = "赛季奖励发放中，请稍后再设宴。"
                     elif int(data.get("season_end") or 0) and int(
                         data["season_end"]
                     ) <= time.time():
@@ -7301,6 +7162,8 @@ class RPSArena(commands.Cog):
                             guild, found_token, "毒桃宴无人赴宴，已撤席。"
                         )
                         reply = "毒桃宴无人赴宴，已撤席。"
+                    elif data.get("payouts"):
+                        reply = "赛季奖励发放中，请稍后再赴宴。"
                     elif int(data.get("season_end") or 0) and int(
                         data["season_end"]
                     ) <= time.time():
